@@ -141,7 +141,7 @@ router.post('/', (req:Request,res:Response)=>{
         if(!isNegativeStockAllowed(firmId) && Number(item.currentStock||0)-baseQuantity < -0.0001) throw new Error(`Insufficient stock for ${item.name}. Available: ${Number(item.currentStock||0)}, Required: ${baseQuantity}`);
         const price=Number(line.price ?? item.salePrice)||0;
         const taxRate=Number(line.taxRate ?? item.taxRate)||0;
-        if(![0,5,18].includes(taxRate)) throw new Error('GST rate must be one of 0%, 5% or 18%');
+        if(![0,5,12,18,28].includes(taxRate)) throw new Error('GST rate must be one of 0%, 5%, 12%, 18% or 28%');
         const calc=calculateLine(price,baseQuantity,Number(line.discountPercentage)||0,taxRate,line.discountAmount===undefined?undefined:Number(line.discountAmount));
         const amount=calc.amount;
         const batchId=line.batchId||null, batchNo=line.batchNumber?String(line.batchNumber).trim():null;

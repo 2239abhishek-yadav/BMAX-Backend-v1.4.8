@@ -12,7 +12,7 @@ import { assertDocumentItemQuantities } from '../lib/quantityPolicy';
 const router = Router();
 
 const DUE_DATE_DOCUMENT_TYPES = ['sale_invoice','purchase_invoice','sale_order','purchase_order','delivery_challan','purchase_return','sale_return'];
-const VALID_GST_SLABS = [0, 5, 18];
+const VALID_GST_SLABS = [0, 5, 12, 18, 28];
 
 // Batch/expiry details are operational inventory attributes, not order/quotation
 // attributes. They become relevant when an actual invoice/challan/return moves
@@ -91,7 +91,7 @@ function moveDocumentToRecycleBin(req: Request, res: Response) {
 }
 
 function firmTaxConfig(firmId:string){ const f:any=db.prepare('SELECT gstType,vatRate,gstin FROM firms WHERE id=?').get(firmId); const mode=String(f?.gstType||'regular'); return {mode, gstin:String(f?.gstin||'').trim(), enabled:mode==='vat' || (mode==='regular' && !!String(f?.gstin||'').trim()), vatRate:Number(f?.vatRate||5)}; }
-function validateLineTax(firmId:string, rate:number, documentType?:string){ const c=firmTaxConfig(firmId); const salesSide=['sale_invoice','sale_order','sale_return','sale_return_challan','sale_quotation','sale_proforma','delivery_challan'].includes(String(documentType||'')); if(salesSide && c.mode!=='vat' && !c.enabled && rate!==0) throw new Error(c.mode==='composition' ? 'Composition taxpayers cannot collect GST separately; use a Bill of Supply.' : 'Sales GST requires Regular GST mode and a GSTIN. Set the item tax rate to 0% or add the firm GSTIN.'); if(c.mode==='vat'){ if(!Number.isFinite(rate)||rate<0||rate>100) throw new Error('VAT rate must be between 0% and 100%'); return; } if(!VALID_GST_SLABS.includes(rate)) throw new Error('GST rate must be one of 0%, 5% or 18%'); }
+function validateLineTax(firmId:string, rate:number, documentType?:string){ const c=firmTaxConfig(firmId); const salesSide=['sale_invoice','sale_order','sale_return','sale_return_challan','sale_quotation','sale_proforma','delivery_challan'].includes(String(documentType||'')); if(salesSide && c.mode!=='vat' && !c.enabled && rate!==0) throw new Error(c.mode==='composition' ? 'Composition taxpayers cannot collect GST separately; use a Bill of Supply.' : 'Sales GST requires Regular GST mode and a GSTIN. Set the item tax rate to 0% or add the firm GSTIN.'); if(c.mode==='vat'){ if(!Number.isFinite(rate)||rate<0||rate>100) throw new Error('VAT rate must be between 0% and 100%'); return; } if(!VALID_GST_SLABS.includes(rate)) throw new Error('GST rate must be one of 0%, 5%, 12%, 18% or 28%'); }
 function lineExpiry(item:any): { month:number|null; year:number|null } {
   const parsed=parseExpiryInput(item?.expiryDate);
   const legacy=expiryFromLegacyDate(item?.expiryDate);

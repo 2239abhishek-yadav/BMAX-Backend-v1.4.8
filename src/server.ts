@@ -11,6 +11,7 @@ import activationRouter from './routes/activation.routes';
 import addonRouter from './routes/addon.routes';
 import profileRouter from './routes/profile.routes';
 import cloudBackupRouter from './routes/cloud-backup.routes';
+import cloudSyncRouter from './routes/cloud-sync.routes';
 import nvidiaAiRouter from './routes/nvidia-ai.routes';
 import { ensureCrmSchema } from './lib/crm';
 import { accessControl } from './middleware/access-control';
@@ -92,6 +93,10 @@ app.use('/addons', activationRouter);
 app.use('/api/profile', profileRouter);
 // Customer cloud backups are authorized by a short-lived Hostinger account session.
 app.use('/api/cloud-backup', cloudBackupRouter);
+// Canonical Cloud Sync API plus compatibility mount for packaged builds
+// whose NEXT_PUBLIC_ACCOUNT_API_URL is configured without the trailing /api.
+app.use('/api/cloud-sync', cloudSyncRouter);
+app.use('/cloud-sync', cloudSyncRouter);
 app.use(accessControl);
 // NVIDIA AI/OCR gateway: validates the central account session and firm ownership before forwarding requests.
 app.use('/api/nvidia-ai', nvidiaAiRouter);
@@ -115,6 +120,8 @@ app.get('/__bmax/diagnostics', (_req: express.Request, res: express.Response) =>
     status: 'running',
     version: packageJson.version,
     routes: {
+      cloudSync: ['POST /api/cloud-sync/exchange', 'POST /cloud-sync/exchange'],
+      cloudSyncHealth: ['GET /api/cloud-sync/health', 'GET /cloud-sync/health'],
       registration: ['POST /subscription/register', 'POST /api/subscription/register'],
       login: ['POST /subscription/login', 'POST /api/subscription/login'],
       companyCreated: ['POST /subscription/company-created', 'POST /api/subscription/company-created'],
