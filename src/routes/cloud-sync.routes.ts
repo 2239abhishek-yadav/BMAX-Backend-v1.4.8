@@ -1,5 +1,9 @@
 import { Router, Request, Response } from 'express';
 const router=Router();
+// Public, non-sensitive deployment probe. It confirms that the currently
+// deployed Render service has loaded this Cloud Sync router without exposing
+// account, firm, pairing, or database information.
+router.get('/health',(_req:Request,res:Response)=>res.json({success:true,service:'bmax-cloud-sync',route:'POST /exchange',version:'1.4.12'}));
 function getConfig(){const endpoint=String(process.env.BMAX_PHP_ACCOUNT_API_URL||'').trim();const token=String(process.env.BMAX_PHP_ACCOUNT_API_TOKEN||'').trim();if(!/^https:\/\//i.test(endpoint)||!token){const e:any=new Error('Hostinger Cloud Sync is not configured.');e.status=503;throw e;}return {endpoint,token};}
 function sessionDetails(req:Request){const accountSessionToken=String(req.headers['x-bmax-account-session']||'').trim();const email=String(req.headers['x-bmax-user-email']||'').trim().toLowerCase();const firmId=String(req.headers['x-bmax-firm-id']||'').trim();if(!/^[a-f0-9]{64}$/.test(accountSessionToken)||!/^\S+@\S+\.\S+$/.test(email)||!/^[a-zA-Z0-9._:-]{1,100}$/.test(firmId)){const e:any=new Error('Please sign in again and select a company before synchronizing.');e.status=401;throw e;}return {accountSessionToken,email,firmId};}
 router.post('/exchange',async(req:Request,res:Response)=>{

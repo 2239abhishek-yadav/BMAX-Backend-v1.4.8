@@ -94,6 +94,7 @@ app.use('/api/profile', profileRouter);
 // Customer cloud backups are authorized by a short-lived Hostinger account session.
 app.use('/api/cloud-backup', cloudBackupRouter);
 app.use('/api/cloud-sync', cloudSyncRouter);
+app.use('/cloud-sync', cloudSyncRouter);
 app.use(accessControl);
 // NVIDIA AI/OCR gateway: validates the central account session and firm ownership before forwarding requests.
 app.use('/api/nvidia-ai', nvidiaAiRouter);
@@ -121,6 +122,8 @@ app.get('/__bmax/diagnostics', (_req: express.Request, res: express.Response) =>
       login: ['POST /subscription/login', 'POST /api/subscription/login'],
       companyCreated: ['POST /subscription/company-created', 'POST /api/subscription/company-created'],
       plans: ['GET /subscription/plans', 'GET /api/subscription/plans'],
+      cloudSync: ['POST /api/cloud-sync/exchange', 'POST /cloud-sync/exchange'],
+      cloudSyncHealth: ['GET /api/cloud-sync/health', 'GET /cloud-sync/health'],
     },
     accountServerConfigured: Boolean(String(process.env.BMAX_PHP_ACCOUNT_API_URL || '').trim() && String(process.env.BMAX_PHP_ACCOUNT_API_TOKEN || '').trim()),
     centralLicenseServerEnabled: String(process.env.BMAX_USE_CENTRAL_LICENSE_SERVER || '') === '1',
