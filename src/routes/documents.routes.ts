@@ -101,6 +101,7 @@ function lineExpiry(item:any): { month:number|null; year:number|null } {
 // Firm-wide stock policy: negative stock is OFF by default. When disabled,
 // every stock-decreasing transaction must have enough current stock.
 function isNegativeStockAllowed(firmId: string): boolean { return getNegativeStockAllowed(firmId); }
+function isServiceItem(firmId:string,itemId:any):boolean { if(!itemId)return false; const row:any=db.prepare('SELECT type FROM items WHERE id=? AND firmId=?').get(String(itemId),firmId); return String(row?.type||'PRODUCT').toUpperCase()==='SERVICE'; }
 
 
 function isStoreStockDocument(documentType: string): boolean {
@@ -130,8 +131,9 @@ function validateStockForDocumentLines(firmId: string, documentType: string, ite
   if (!stockDecrease || (isNegativeStockAllowed(firmId) && !strictReturn)) return;
   for (const line of Array.isArray(items) ? items : []) {
     if (!line?.itemId) continue;
-    const dbItem:any = db.prepare('SELECT name,currentStock,decimalEnabled FROM items WHERE id=? AND firmId=? AND isActive=1').get(line.itemId, firmId);
+    const dbItem:any = db.prepare('SELECT name,type,currentStock,decimalEnabled FROM items WHERE id=? AND firmId=? AND isActive=1').get(line.itemId, firmId);
     if (!dbItem) throw new Error(`Item not found or inactive: ${line.name || line.itemId}`);
+    if (String(dbItem.type||'PRODUCT').toUpperCase()==='SERVICE') continue;
     assertDocumentItemQuantities(dbItem, line);
     const resolved = resolveLineUnit(firmId, documentType, dbItem, line);
     const qty = Number(resolved.baseQuantity || 0);
@@ -233,6 +235,7 @@ function resolveLineUnit(firmId: string, documentType: string, item: any, line: 
   const qty1 = parseFloat(line.quantity) || 0;
   const qty2 = parseFloat(line.secondaryQuantity) || 0;
   const unitsEnabled = getModuleSettings(firmId, documentType).unitsEnabled;
+  if (String(item?.type||'PRODUCT').toUpperCase()==='SERVICE') return { baseQuantity: qty1, isSecondaryUnit: 0, unitId: item?.unitId || line.unitId || null, secondaryQuantity: 0, secondaryUnitId: null };
   if (!unitsEnabled || !item) return { baseQuantity: qty1, isSecondaryUnit: 0, unitId: item?.unitId || line.unitId || null, secondaryQuantity: 0, secondaryUnitId: null };
   const factor = parseFloat(item.conversionFactor) || 1;
   const hasSecondary = item.secondaryUnitId && qty2 > 0;
@@ -398,9 +401,9 @@ router.post('/hold', (req: Request, res: Response) => {
     db.prepare(`INSERT INTO documents (${cols.join(',')}) VALUES (${cols.map(()=>'?').join(',')})`).run(...cols.map(k=>docVals[k]));
     const icols=new Set((db.prepare('PRAGMA table_info(document_items)').all() as any[]).map(c=>c.name));
     for(const item of items){
-      const dbItem=item.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor FROM items WHERE id=?').get(item.itemId) as any:null;
+      const dbItem=item.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type FROM items WHERE id=?').get(item.itemId) as any:null;
       const resolved=resolveLineUnit(firmId,'sale_invoice',dbItem,item);
-      const vals:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId||null,godownId:item.godownId||b.godownId||null,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolved.unitId,isSecondaryUnit:resolved.isSecondaryUnit,baseQuantity:resolved.baseQuantity,secondaryQuantity:item.secondaryQuantity||0,secondaryUnitId:item.secondaryUnitId||null,priceUnitId:item.priceUnitId||null,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:batchDetailsAllowed ? (item.batchId||null) : null,batchNumber:batchDetailsAllowed ? (item.batchNumber||null) : null,expiryDate:null,expiryMonth:batchDetailsAllowed ? lineExpiry(item).month : null,expiryYear:batchDetailsAllowed ? lineExpiry(item).year : null,mfgDate:batchDetailsAllowed ? (item.mfgDate||null) : null,packing:item.packing||null,freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
+      const vals:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId||null,godownId:item.godownId||b.godownId||null,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolved.unitId,isSecondaryUnit:resolved.isSecondaryUnit,baseQuantity:resolved.baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.batchId||null) : null,batchNumber:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.batchNumber||null) : null,batchBarcode:!isServiceItem(firmId,item.itemId)?(item.batchBarcode||null):null,expiryDate:null,expiryMonth:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).month : null,expiryYear:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).year : null,mfgDate:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.mfgDate||null) : null,packing:isServiceItem(firmId,item.itemId)?null:(item.packing||null),freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
       const cs=Object.keys(vals).filter(k=>icols.has(k)); db.prepare(`INSERT INTO document_items (${cs.join(',')}) VALUES (${cs.map(()=>'?').join(',')})`).run(...cs.map(k=>vals[k]));
     }
     const doc=db.prepare('SELECT * FROM documents WHERE id=?').get(id) as any; const docItems=db.prepare('SELECT * FROM document_items WHERE documentId=?').all(id);
@@ -440,7 +443,11 @@ router.get('/:id', (req: Request, res: Response) => {
       COALESCE(di.mfgDate, b.mfgDate) AS mfgDate,
       COALESCE(di.packing, b.packing) AS packing,
       COALESCE(di.mrp, b.mrp) AS mrp,
-      COALESCE(di.sellingRate, b.sellingRate) AS sellingRate
+      COALESCE(di.sellingRate, b.sellingRate) AS sellingRate,
+      COALESCE(NULLIF(TRIM(di.batchBarcode), ''), b.barcode, '') AS resolvedBatchBarcode,
+      i.barcode AS itemBarcode,
+      i.itemCode AS itemCode,
+      i.taxRate AS itemTaxRate
       FROM document_items di
       LEFT JOIN items i ON i.id=di.itemId AND i.firmId=di.firmId
       LEFT JOIN inventory_batches b ON b.id=di.batchId AND b.firmId=di.firmId
@@ -697,6 +704,7 @@ router.post('/', (req: Request, res: Response) => {
         // Reserve legacy/unreserved rows atomically before the restore step below.
         if (Number(cr.stockReserved||0)!==1) {
           for (const it of cis) {
+            if (isServiceItem(firmId,it.itemId)) continue;
             const item:any = db.prepare('SELECT * FROM items WHERE id=? AND firmId=? AND isActive=1').get(it.itemId,firmId);
             if (!item) throw new Error(`Item not found or inactive: ${it.name}`);
             const qty = Number(it.baseQuantity||it.quantity||0);
@@ -714,6 +722,7 @@ router.post('/', (req: Request, res: Response) => {
             }
           }
           for (const it of cis) {
+            if (isServiceItem(firmId,it.itemId)) continue;
             const qty=Number(it.baseQuantity||it.quantity||0);
             const item:any=db.prepare('SELECT name FROM items WHERE id=? AND firmId=?').get(it.itemId,firmId);
             db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=? AND firmId=?').run(qty,nowRestore,it.itemId,firmId);
@@ -726,6 +735,7 @@ router.post('/', (req: Request, res: Response) => {
         }
 
         for (const it of cis) {
+          if (isServiceItem(firmId,it.itemId)) continue;
           const qty=Number(it.baseQuantity||it.quantity||0); if(qty<=0) continue;
           db.prepare('UPDATE items SET currentStock=currentStock+?,updatedAt=? WHERE id=? AND firmId=?').run(qty,nowRestore,it.itemId,firmId);
           if(it.batchId) db.prepare('UPDATE inventory_batches SET quantity=quantity+?,updatedAt=? WHERE id=? AND firmId=?').run(qty,nowRestore,it.batchId,firmId);
@@ -768,7 +778,7 @@ router.post('/', (req: Request, res: Response) => {
       );
 
       for (const item of items) {
-        const dbItem = item.itemId ? db.prepare('SELECT unitId, secondaryUnitId, conversionFactor FROM items WHERE id = ?').get(item.itemId) as any : null;
+        const dbItem = item.itemId ? db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type FROM items WHERE id=? AND firmId=?').get(item.itemId,firmId) as any : null;
         const { baseQuantity, isSecondaryUnit, unitId: resolvedUnitId } = resolveLineUnit(firmId, documentType, dbItem, item);
 
         const itemValues: Record<string, any> = {
@@ -779,7 +789,7 @@ router.post('/', (req: Request, res: Response) => {
           price: item.price || 0, discount: item.discount || 0, discountType: item.discountType || 'amount',
           discountPercentage: item.discountPercentage || 0, discountAmount: item.discountAmount || 0,
           taxRate: item.taxRate || 0, taxAmount: item.taxAmount || 0, amount: item.amount || 0,
-          batchId: item.batchId || null, batchNumber: item.batchNumber || null,
+          batchId: String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE' ? null : (item.batchId || null), batchNumber: String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE' ? null : (item.batchNumber || null), batchBarcode: String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE' ? null : (item.batchBarcode || null),
           expiryDate: item.expiryDate || null,
           expiryMonth: lineExpiry(item).month, expiryYear: lineExpiry(item).year,
           mfgDate: item.mfgDate || null, packing: item.packing || null, freeQuantity: item.freeQuantity || 0,
@@ -792,7 +802,7 @@ router.post('/', (req: Request, res: Response) => {
           .run(...itemColumns.map(k => itemValues[k]));
 
         // Enforce firm-wide negative-stock policy before applying any stock decrease.
-        if (item.itemId) {
+        if (item.itemId && !isServiceItem(firmId,item.itemId)) {
           const isStockDecrease = ['sale_invoice','sale_order','delivery_challan','purchase_return'].includes(documentType) && !isPurchaseChallanDoc;
           if (isStockDecrease && (!isNegativeStockAllowed(firmId) || ['purchase_return','purchase_return_challan'].includes(documentType))) {
             const stockRow = db.prepare('SELECT currentStock FROM items WHERE id=? AND firmId=?').get(item.itemId, firmId) as any;
@@ -805,7 +815,7 @@ router.post('/', (req: Request, res: Response) => {
 
         // Batch-aware stock: purchase adds to the selected batch; sale deducts from it.
         // Zero-stock batches are retained for history and disappear only from active selectors.
-        if (item.itemId) {
+        if (item.itemId && !isServiceItem(firmId,item.itemId)) {
           const isSaleBatch = ['sale_invoice','sale_order','delivery_challan'].includes(documentType) && !isPurchaseChallanDoc;
           const isPurchaseBatch = ['purchase_invoice','purchase_order','purchase_challan'].includes(documentType);
           const isSaleReturnBatch = ['sale_return','sale_return_challan'].includes(documentType);
@@ -822,9 +832,18 @@ router.post('/', (req: Request, res: Response) => {
           if ((batchNo || item.batchId) && isPurchaseBatch && batchExpiryEnabled && (!ex.month || !ex.year)) {
             throw new Error(`Expiry Month and Expiry Year are required for batch ${batchNo || item.batchId}`);
           }
-          if ((batchNo || item.batchId)) {
+          if ((batchNo || item.batchId || item.batchBarcode)) {
             let batch = item.batchId ? db.prepare('SELECT * FROM inventory_batches WHERE id=? AND firmId=? AND itemId=?').get(item.batchId,firmId,item.itemId) as any : null;
             if (!batch && batchNo) batch = db.prepare('SELECT * FROM inventory_batches WHERE firmId=? AND itemId=? AND batchNumber=?').get(firmId,item.itemId,batchNo) as any;
+            const requestedBatchBarcode=String(item.batchBarcode||'').trim();
+            if(isPurchaseBatch && requestedBatchBarcode){
+              const barcodeSetting:any=db.prepare("SELECT settingValue FROM firm_settings WHERE firmId=? AND settingType='items' AND settingKey='allowDuplicateBarcode'").get(firmId);
+              if(String(barcodeSetting?.settingValue||'false').toLowerCase()!=='true'){
+                const itemConflict:any=db.prepare("SELECT id FROM items WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(firmId,requestedBatchBarcode);
+                const batchConflict:any=db.prepare("SELECT id FROM inventory_batches WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) AND (?='' OR id<>?) LIMIT 1").get(firmId,requestedBatchBarcode,String(batch?.id||''),String(batch?.id||''));
+                if(itemConflict||batchConflict)throw new Error('This barcode is already assigned to another item or batch.');
+              }
+            }
             if (nonCreatingBatchDoc && batchTracking && !batch) throw new Error(`Select an existing batch for ${item.name}. New batches can only be created in Purchase or Manufacturing.`);
             const freeQty = Math.max(0, Number(item.freeQuantity) || 0);
             const stockQuantity = baseQuantity + ((isPurchaseBatch && freeQty) ? freeQty : 0);
@@ -833,23 +852,23 @@ router.post('/', (req: Request, res: Response) => {
             if (batch) {
               if (delta < 0 && (!isNegativeStockAllowed(firmId) || isPurchaseReturnBatch) && Number(batch.quantity||0) + delta < -0.0001) throw new Error(`Insufficient batch stock for ${item.name} / ${batchNo}`);
               if (isPurchaseBatch) {
-                db.prepare(`UPDATE inventory_batches SET quantity=quantity+?,expiryDate=NULL,expiryMonth=?,expiryYear=?,mfgDate=COALESCE(?,mfgDate),packing=COALESCE(?,packing),purchaseRate=?,mrp=?,sellingRate=?,markup=?,updatedAt=? WHERE id=?`)
-                  .run(delta,ex.month,ex.year,item.mfgDate||null,item.packing||null,Number(item.price)||Number(batch.purchaseRate)||0,Number(item.mrp)||Number(batch.mrp)||0,Number(item.sellingRate)||Number(batch.sellingRate)||0,Number(item.markup)||Number(batch.markup)||0,now,batch.id);
+                db.prepare(`UPDATE inventory_batches SET quantity=quantity+?,barcode=COALESCE(?,barcode),expiryDate=NULL,expiryMonth=?,expiryYear=?,mfgDate=COALESCE(?,mfgDate),packing=COALESCE(?,packing),purchaseRate=?,mrp=?,sellingRate=?,markup=?,updatedAt=? WHERE id=?`)
+                  .run(delta,String(item.batchBarcode||'').trim()||null,ex.month,ex.year,item.mfgDate||null,item.packing||null,Number(item.price)||Number(batch.purchaseRate)||0,Number(item.mrp)||Number(batch.mrp)||0,Number(item.sellingRate)||Number(batch.sellingRate)||0,Number(item.markup)||Number(batch.markup)||0,now,batch.id);
               } else {
                 // Sales and returns only move quantity. Batch metadata remains immutable from selling screens.
                 db.prepare(`UPDATE inventory_batches SET quantity=quantity+?,updatedAt=? WHERE id=?`).run(delta,now,batch.id);
               }
             } else if (isPurchaseBatch && delta > 0) {
               const ex=lineExpiry(item);
-              db.prepare(`INSERT INTO inventory_batches(id,firmId,itemId,batchNumber,expiryDate,expiryMonth,expiryYear,mfgDate,packing,purchaseRate,mrp,sellingRate,markup,quantity,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-                .run(uuidv4(),firmId,item.itemId,batchNo,null,ex.month,ex.year,item.mfgDate||null,item.packing||null,Number(item.price)||0,Number(item.mrp)||0,Number(item.sellingRate)||0,Number(item.markup)||0,delta,now,now);
+              db.prepare(`INSERT INTO inventory_batches(id,firmId,itemId,batchNumber,barcode,expiryDate,expiryMonth,expiryYear,mfgDate,packing,purchaseRate,mrp,sellingRate,markup,quantity,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+                .run(uuidv4(),firmId,item.itemId,batchNo,String(item.batchBarcode||'').trim()||null,null,ex.month,ex.year,item.mfgDate||null,item.packing||null,Number(item.price)||0,Number(item.mrp)||0,Number(item.sellingRate)||0,Number(item.markup)||0,delta,now,now);
             }
           }
         }
 
         // Update stock for products — always in base-unit (Unit 1) terms, regardless
         // of which unit the line was sold/purchased in.
-        if (item.itemId) {
+        if (item.itemId && !isServiceItem(firmId,item.itemId)) {
           const isSale = ['sale_invoice', 'sale_order', 'delivery_challan'].includes(documentType) && !isPurchaseChallanDoc;
           const isPurchase = ['purchase_invoice', 'purchase_order', 'purchase_challan'].includes(documentType);
           const isSaleReturn = ['sale_return','sale_return_challan'].includes(documentType);
@@ -1061,7 +1080,7 @@ router.post('/convert-pending-to-invoice', (req: Request, res: Response) => {
         const allowed=Math.max(0,original-allocatedBefore);
         if(requested<=0) continue;
         if(requested>allowed+0.0001) throw new Error(`Selected quantity for ${srcItem.name||srcItem.itemId} exceeds pending quantity. Allowed: ${allowed}, Selected: ${requested}`);
-        const vals:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolvedUnitId,isSecondaryUnit,baseQuantity,secondaryQuantity:item.secondaryQuantity||0,secondaryUnitId:item.secondaryUnitId||null,sourceDocumentId:sourceId,sourceDocumentItemId:sourceItemId,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:null,batchNumber:null,expiryDate:null,expiryMonth:null,expiryYear:null,mfgDate:null,packing:item.packing||null,freeQuantity:0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
+        const vals:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolvedUnitId,isSecondaryUnit,baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:(item.secondaryQuantity||0),secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),sourceDocumentId:sourceId,sourceDocumentItemId:sourceItemId,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:null,batchNumber:null,expiryDate:null,expiryMonth:null,expiryYear:null,mfgDate:null,packing:item.packing||null,freeQuantity:0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
         const cs=Object.keys(vals).filter(k=>icolsSet.has(k)); db.prepare(`INSERT INTO document_items (${cs.join(',')}) VALUES (${cs.map(()=>'?').join(',')})`).run(...cs.map(k=>vals[k]));
         selectedBySource.set(sourceId,(selectedBySource.get(sourceId)||0)+requested);
         if(item.itemId){ db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=? AND firmId=?').run(requested,now,item.itemId,firmId); }
@@ -1147,9 +1166,9 @@ router.post('/convert-proforma-to-invoice', (req: Request, res: Response) => {
       for(const item of sourceItems){
         const dbItem=item.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor FROM items WHERE id=?').get(item.itemId) as any:null;
         const resolved=resolveLineUnit(firmId,'sale_invoice',dbItem,item);
-        const v:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolved.unitId,isSecondaryUnit:resolved.isSecondaryUnit,baseQuantity:resolved.baseQuantity,secondaryQuantity:item.secondaryQuantity||0,secondaryUnitId:item.secondaryUnitId||null,priceUnitId:item.priceUnitId||null,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:batchDetailsAllowedForUpdate ? (item.batchId||null) : null,batchNumber:batchDetailsAllowedForUpdate ? (item.batchNumber||null) : null,expiryDate:null,expiryMonth:batchDetailsAllowedForUpdate ? lineExpiry(item).month : null,expiryYear:batchDetailsAllowedForUpdate ? lineExpiry(item).year : null,mfgDate:batchDetailsAllowedForUpdate ? (item.mfgDate||null) : null,packing:item.packing||null,freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
+        const v:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolved.unitId,isSecondaryUnit:resolved.isSecondaryUnit,baseQuantity:resolved.baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.batchId||null) : null,batchNumber:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.batchNumber||null) : null,expiryDate:null,expiryMonth:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).month : null,expiryYear:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).year : null,mfgDate:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.mfgDate||null) : null,packing:item.packing||null,freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
         const cs=Object.keys(v).filter(k=>icols.has(k)); db.prepare(`INSERT INTO document_items (${cs.join(',')}) VALUES (${cs.map(()=>'?').join(',')})`).run(...cs.map(k=>v[k]));
-        if(item.itemId && resolved.baseQuantity>0){ const qty=Number(resolved.baseQuantity); if(item.batchId) db.prepare('UPDATE inventory_batches SET quantity=quantity-?,updatedAt=? WHERE id=? AND firmId=?').run(qty,now,item.batchId,firmId); db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=?').run(qty,now,item.itemId); }
+        if(item.itemId && resolved.baseQuantity>0 && !isServiceItem(firmId,item.itemId)){ const qty=Number(resolved.baseQuantity); if(item.batchId) db.prepare('UPDATE inventory_batches SET quantity=quantity-?,updatedAt=? WHERE id=? AND firmId=?').run(qty,now,item.batchId,firmId); db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=?').run(qty,now,item.itemId); }
       }
       // Carry only advances explicitly received against this exact proforma into
       // the converted invoice. The receipt/cash movement already exists; create
@@ -1372,7 +1391,7 @@ router.put('/:id' , (req: Request, res: Response) => {
     const updateItemColumns = [
       'id','documentId','firmId','itemId','godownId','name','description','hsnCode','quantity','unit','unitId',
       'isSecondaryUnit','baseQuantity','secondaryQuantity','secondaryUnitId','price','discount','discountType',
-      'discountPercentage','discountAmount','taxRate','taxAmount','amount','batchId','batchNumber','expiryDate',
+      'discountPercentage','discountAmount','taxRate','taxAmount','amount','batchId','batchNumber','batchBarcode','expiryDate',
       'expiryMonth','expiryYear','mfgDate','packing','freeQuantity','mrp','sellingRate','markup','createdAt','updatedAt'
     ].filter(c=>actualUpdateItemColumns.has(c));
     // Use named bindings for modification inserts. This makes the binding contract
@@ -1382,7 +1401,7 @@ router.put('/:id' , (req: Request, res: Response) => {
     const insertItem = db.prepare(`INSERT INTO document_items (${updateItemColumns.join(',')}) VALUES (${updateItemColumns.map(c=>`@${c}`).join(',')})`);
 
     for (const item of items) {
-      const dbItem = item.itemId ? db.prepare('SELECT unitId, secondaryUnitId, conversionFactor FROM items WHERE id = ?').get(item.itemId) as any : null;
+      const dbItem = item.itemId ? db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type FROM items WHERE id=? AND firmId=?').get(item.itemId,doc.firmId) as any : null;
       const { baseQuantity, isSecondaryUnit, unitId: resolvedUnitId } = resolveLineUnit(doc.firmId, doc.documentType, dbItem, item);
       if (['purchase_return','purchase_return_challan','purchase_challan'].includes(String(doc.documentType))) {
         if (!Number.isFinite(Number(baseQuantity)) || Number(baseQuantity) < 0 || Number(item.freeQuantity || 0) < 0) {
@@ -1392,15 +1411,15 @@ router.put('/:id' , (req: Request, res: Response) => {
 
       const updateItemValues: Record<string,any> = {
         id:uuidv4(),documentId:req.params.id,firmId:doc.firmId,itemId:item.itemId,godownId:item.godownId || updateGodownId || null,name:item.name,description:item.description,hsnCode:item.hsnCode,
-        quantity:item.quantity||0,unit:item.unit,unitId:resolvedUnitId,isSecondaryUnit:isSecondaryUnit,baseQuantity,secondaryQuantity:item.secondaryQuantity||0,secondaryUnitId:item.secondaryUnitId||null,priceUnitId:item.priceUnitId||null,
+        quantity:item.quantity||0,unit:item.unit,unitId:resolvedUnitId,isSecondaryUnit:isSecondaryUnit,baseQuantity,secondaryQuantity:isServiceItem(doc.firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(doc.firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,
         price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,
-        batchId:item.batchId||null,batchNumber:item.batchNumber||null,expiryDate:null,expiryMonth:lineExpiry(item).month,expiryYear:lineExpiry(item).year,mfgDate:item.mfgDate||null,packing:item.packing||null,freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now
+        batchId:String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE'?null:(item.batchId||null),batchNumber:String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE'?null:(item.batchNumber||null),batchBarcode:isServiceItem(doc.firmId,item.itemId)?null:(item.batchBarcode||null),expiryDate:null,expiryMonth:isServiceItem(doc.firmId,item.itemId)?null:lineExpiry(item).month,expiryYear:isServiceItem(doc.firmId,item.itemId)?null:lineExpiry(item).year,mfgDate:isServiceItem(doc.firmId,item.itemId)?null:(item.mfgDate||null),packing:isServiceItem(doc.firmId,item.itemId)?null:(item.packing||null),freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now
       };
       const itemBindings:any = {}; for (const k of updateItemColumns) itemBindings[k] = updateItemValues[k];
       insertItem.run(itemBindings);
 
       // Apply new stock changes — base-unit terms.
-      if (item.itemId && doc.documentType) {
+      if (item.itemId && doc.documentType && !isServiceItem(doc.firmId,item.itemId)) {
         const isSale = ['sale_invoice', 'sale_order', 'delivery_challan'].includes(doc.documentType);
         const isPurchase = ['purchase_invoice', 'purchase_order'].includes(doc.documentType);
         const isSaleReturn = ['sale_return','sale_return_challan'].includes(doc.documentType);
@@ -1408,6 +1427,18 @@ router.put('/:id' , (req: Request, res: Response) => {
         const freeQty = isPurchase ? Math.max(0, Number(item.freeQuantity)||0) : 0;
         const stockQty = baseQuantity + freeQty;
         const batchDelta = (isSale || isPurchaseReturn) ? -baseQuantity : (isPurchase || isSaleReturn) ? stockQty : 0;
+        const requestedBatchBarcode=String(item.batchBarcode||'').trim()||null;
+        const matchedPurchaseBatch:any=item.batchId
+          ? db.prepare('SELECT id FROM inventory_batches WHERE id=? AND firmId=? AND itemId=?').get(item.batchId,doc.firmId,item.itemId)
+          : (item.batchNumber ? db.prepare('SELECT id FROM inventory_batches WHERE firmId=? AND itemId=? AND batchNumber=?').get(doc.firmId,item.itemId,String(item.batchNumber).trim()) : null);
+        if(isPurchase && requestedBatchBarcode){
+          const barcodeSetting:any=db.prepare("SELECT settingValue FROM firm_settings WHERE firmId=? AND settingType='items' AND settingKey='allowDuplicateBarcode'").get(doc.firmId);
+          if(String(barcodeSetting?.settingValue||'false').toLowerCase()!=='true'){
+            const itemConflict:any=db.prepare("SELECT id FROM items WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(doc.firmId,requestedBatchBarcode);
+            const batchConflict:any=db.prepare("SELECT id FROM inventory_batches WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) AND (?='' OR id<>?) LIMIT 1").get(doc.firmId,requestedBatchBarcode,String(matchedPurchaseBatch?.id||''),String(matchedPurchaseBatch?.id||''));
+            if(itemConflict||batchConflict)throw new Error('This barcode is already assigned to another item or batch.');
+          }
+        }
         if (batchDelta < 0 && (!isNegativeStockAllowed(doc.firmId) || isPurchaseReturn)) {
           const stockRow = db.prepare('SELECT currentStock FROM items WHERE id=? AND firmId=?').get(item.itemId, doc.firmId) as any;
           const available = Number(stockRow?.currentStock || 0);
@@ -1419,11 +1450,11 @@ router.put('/:id' , (req: Request, res: Response) => {
           const b0=db.prepare('SELECT quantity FROM inventory_batches WHERE id=? AND firmId=? AND itemId=?').get(item.batchId,doc.firmId,item.itemId) as any;
           if (b0 && (!isNegativeStockAllowed(doc.firmId) || isPurchaseReturn) && Number(b0.quantity||0) + batchDelta < -0.0001) throw new Error(`Insufficient batch stock for ${item.name} / ${item.batchNumber||item.batchId}`);
         }
-        if (item.batchId && batchDelta) { const ex=lineExpiry(item); db.prepare('UPDATE inventory_batches SET quantity=quantity+?,expiryDate=NULL,expiryMonth=?,expiryYear=?,updatedAt=? WHERE id=? AND firmId=?').run(batchDelta,ex.month,ex.year,now,item.batchId,doc.firmId); }
+        if (item.batchId && batchDelta) { const ex=lineExpiry(item); db.prepare('UPDATE inventory_batches SET quantity=quantity+?,barcode=COALESCE(?,barcode),expiryDate=NULL,expiryMonth=?,expiryYear=?,mfgDate=CASE WHEN ? IS NOT NULL THEN ? ELSE mfgDate END,updatedAt=? WHERE id=? AND firmId=?').run(batchDelta,isPurchase?requestedBatchBarcode:null,ex.month,ex.year,isPurchase?(item.mfgDate||null):null,isPurchase?(item.mfgDate||null):null,now,item.batchId,doc.firmId); }
         if (!item.batchId && item.batchNumber && batchDelta) {
           const b=db.prepare('SELECT id,quantity FROM inventory_batches WHERE firmId=? AND itemId=? AND batchNumber=?').get(doc.firmId,item.itemId,item.batchNumber) as any;
-          if(b) { if (batchDelta < 0 && (!isNegativeStockAllowed(doc.firmId) || isPurchaseReturn) && Number(b.quantity||0)+batchDelta < -0.0001) throw new Error(`Insufficient batch stock for ${item.name} / ${item.batchNumber}`); const ex=lineExpiry(item); db.prepare('UPDATE inventory_batches SET quantity=quantity+?,expiryDate=NULL,expiryMonth=?,expiryYear=?,updatedAt=? WHERE id=?').run(batchDelta,ex.month,ex.year,now,b.id); }
-          else if (batchDelta > 0) { const ex=lineExpiry(item); db.prepare(`INSERT INTO inventory_batches(id,firmId,itemId,batchNumber,expiryDate,expiryMonth,expiryYear,mfgDate,packing,purchaseRate,mrp,sellingRate,markup,quantity,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(uuidv4(),doc.firmId,item.itemId,String(item.batchNumber).trim(),null,ex.month,ex.year,item.mfgDate||null,item.packing||null,Number(item.price)||0,Number(item.mrp)||0,Number(item.sellingRate)||0,Number(item.markup)||0,batchDelta,now,now); }
+          if(b) { if (batchDelta < 0 && (!isNegativeStockAllowed(doc.firmId) || isPurchaseReturn) && Number(b.quantity||0)+batchDelta < -0.0001) throw new Error(`Insufficient batch stock for ${item.name} / ${item.batchNumber}`); const ex=lineExpiry(item); db.prepare('UPDATE inventory_batches SET quantity=quantity+?,barcode=COALESCE(?,barcode),expiryDate=NULL,expiryMonth=?,expiryYear=?,mfgDate=CASE WHEN ? IS NOT NULL THEN ? ELSE mfgDate END,updatedAt=? WHERE id=?').run(batchDelta,isPurchase?requestedBatchBarcode:null,ex.month,ex.year,isPurchase?(item.mfgDate||null):null,isPurchase?(item.mfgDate||null):null,now,b.id); }
+          else if (batchDelta > 0) { const ex=lineExpiry(item); db.prepare(`INSERT INTO inventory_batches(id,firmId,itemId,batchNumber,barcode,expiryDate,expiryMonth,expiryYear,mfgDate,packing,purchaseRate,mrp,sellingRate,markup,quantity,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(uuidv4(),doc.firmId,item.itemId,String(item.batchNumber).trim(),requestedBatchBarcode,ex.month,ex.year,item.mfgDate||null,item.packing||null,Number(item.price)||0,Number(item.mrp)||0,Number(item.sellingRate)||0,Number(item.markup)||0,batchDelta,now,now); }
         }
         if (isSale || isPurchaseReturn) db.prepare('UPDATE items SET currentStock = currentStock - ?, updatedAt = ? WHERE id = ?').run(baseQuantity, now, item.itemId);
         else if (isPurchase) db.prepare('UPDATE items SET currentStock = currentStock + ?, updatedAt = ? WHERE id = ?').run(stockQty, now, item.itemId);

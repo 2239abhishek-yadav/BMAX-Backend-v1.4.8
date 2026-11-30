@@ -14,7 +14,7 @@ router.get('/', (req: Request, res: Response) => {
     let q = `SELECT b.*, i.name AS itemName FROM inventory_batches b JOIN items i ON i.id=b.itemId WHERE b.firmId=? AND b.itemId=?`;
     const params: any[] = [firmId, itemId];
     if (includeZero !== 'true') q += ' AND b.quantity > 0';
-    if (search) { q += ' AND COALESCE(b.batchNumber,\'\') LIKE ?'; params.push(`%${search}%`); }
+    if (search) { q += ' AND (COALESCE(b.batchNumber,\'\') LIKE ? OR COALESCE(b.barcode,\'\') LIKE ?)'; params.push(`%${search}%`,`%${search}%`); }
     q += ' ORDER BY CASE WHEN b.expiryYear IS NULL OR b.expiryMonth IS NULL THEN 1 ELSE 0 END, b.expiryYear ASC, b.expiryMonth ASC, b.updatedAt DESC';
     res.json({ success:true, data: db.prepare(q).all(params) });
   } catch(e:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
@@ -119,12 +119,13 @@ router.get('/lookup', (req: Request, res: Response) => {
 
 router.post('/', (req: Request, res: Response) => {
   try {
-    const {firmId,itemId,batchNumber=null,expiryMonth=null,expiryYear=null,expiryDate=null,mfgDate=null,packing=null,purchaseRate=0,mrp=0,sellingRate=0,markup=0,schemeBuyQty=0,schemeFreeQty=0,quantity=0,source=''}=req.body;
+    const {firmId,itemId,batchNumber=null,barcode,batchBarcode,expiryMonth=null,expiryYear=null,expiryDate=null,mfgDate=null,packing=null,purchaseRate=0,mrp=0,sellingRate=0,markup=0,schemeBuyQty=0,schemeFreeQty=0,quantity=0,source=''}=req.body;
     if(!firmId||!itemId)return res.status(400).json({error:'firmId and itemId required'});
     const normalizedSource=String(source).toLowerCase();
     if (!['purchase','opening_stock'].includes(normalizedSource)) return res.status(403).json({error:'New batches can only be created from Purchase or Opening Stock. Select an existing batch in Sales.'});
-    const item:any=db.prepare('SELECT id,firmId,enableBatchTracking,decimalEnabled FROM items WHERE id=? AND firmId=?').get(itemId,firmId);
+    const item:any=db.prepare('SELECT id,firmId,type,enableBatchTracking,decimalEnabled FROM items WHERE id=? AND firmId=?').get(itemId,firmId);
     if(!item)return res.status(404).json({error:'Item not found'});
+    if(String(item.type||'PRODUCT').toUpperCase()==='SERVICE')return res.status(400).json({error:'Service items do not use batch or expiry tracking.'});
     const qty=Number(quantity)||0;
     if(normalizedSource==='opening_stock' && (!Number.isFinite(qty)||qty<=0))return res.status(400).json({error:'Enter a valid batch quantity greater than 0'});
     if(normalizedSource==='opening_stock'){
@@ -152,19 +153,28 @@ router.post('/', (req: Request, res: Response) => {
       return res.status(400).json({error:'Expiry month/year cannot be before Manufacturing month/year'});
     if((req.body.requireExpiry === true || String(req.body.requireExpiry).toLowerCase() === 'true') && (!em || !ey)) return res.status(400).json({error:'Expiry Month and Expiry Year are required for a batch'});
     const normalizedBatchNumber=String(batchNumber||'').trim() || null;
+    const normalizedBarcode=String(barcode||batchBarcode||'').trim() || null;
     if(normalizedSource==='opening_stock' && !normalizedBatchNumber)return res.status(400).json({error:'Batch Number is required'});
+    if(normalizedBarcode){
+      const settings=db.prepare("SELECT settingValue FROM firm_settings WHERE firmId=? AND settingType='items' AND settingKey='allowDuplicateBarcode'").get(firmId) as any;
+      if(String(settings?.settingValue||'false').toLowerCase()!=='true'){
+        const itemConflict=db.prepare("SELECT id FROM items WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(firmId,normalizedBarcode) as any;
+        const batchConflict=db.prepare("SELECT id FROM inventory_batches WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) AND (?='' OR id<>?) LIMIT 1").get(firmId,normalizedBarcode,String(req.body.batchId||''),String(req.body.batchId||'')) as any;
+        if(itemConflict||batchConflict)return res.status(409).json({error:'This barcode is already assigned to another item or batch.'});
+      }
+    }
     const now=new Date().toISOString();
     const saveBatch=db.transaction(()=>{
       const existing:any=normalizedBatchNumber ? db.prepare('SELECT * FROM inventory_batches WHERE firmId=? AND itemId=? AND batchNumber=?').get(firmId,itemId,normalizedBatchNumber) : null;
       let batchId:string;
       if(existing){
         batchId=existing.id;
-        db.prepare(`UPDATE inventory_batches SET expiryDate=?,expiryMonth=?,expiryYear=?,mfgDate=COALESCE(?,mfgDate),packing=COALESCE(?,packing),purchaseRate=?,mrp=?,sellingRate=?,markup=?,schemeBuyQty=?,schemeFreeQty=?,quantity=quantity+?,updatedAt=? WHERE id=?`)
-          .run(canonicalExpiryDate,em,ey,canonicalMfgDate,packing,Number(purchaseRate)||0,Number(mrp)||0,Number(sellingRate)||0,Number(markup)||0,commercial.schemeBuyQty,commercial.schemeFreeQty,qty,now,batchId);
+        db.prepare(`UPDATE inventory_batches SET barcode=COALESCE(?,barcode),expiryDate=?,expiryMonth=?,expiryYear=?,mfgDate=COALESCE(?,mfgDate),packing=COALESCE(?,packing),purchaseRate=?,mrp=?,sellingRate=?,markup=?,schemeBuyQty=?,schemeFreeQty=?,quantity=quantity+?,updatedAt=? WHERE id=?`)
+          .run(normalizedBarcode,canonicalExpiryDate,em,ey,canonicalMfgDate,packing,Number(purchaseRate)||0,Number(mrp)||0,Number(sellingRate)||0,Number(markup)||0,commercial.schemeBuyQty,commercial.schemeFreeQty,qty,now,batchId);
       } else {
         batchId=uuidv4();
-        db.prepare(`INSERT INTO inventory_batches(id,firmId,itemId,batchNumber,expiryDate,expiryMonth,expiryYear,mfgDate,packing,purchaseRate,mrp,sellingRate,markup,schemeBuyQty,schemeFreeQty,quantity,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-          .run(batchId,firmId,itemId,normalizedBatchNumber,canonicalExpiryDate,em,ey,canonicalMfgDate,packing,Number(purchaseRate)||0,Number(mrp)||0,Number(sellingRate)||0,Number(markup)||0,commercial.schemeBuyQty,commercial.schemeFreeQty,qty,now,now);
+        db.prepare(`INSERT INTO inventory_batches(id,firmId,itemId,batchNumber,barcode,expiryDate,expiryMonth,expiryYear,mfgDate,packing,purchaseRate,mrp,sellingRate,markup,schemeBuyQty,schemeFreeQty,quantity,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(batchId,firmId,itemId,normalizedBatchNumber,normalizedBarcode,canonicalExpiryDate,em,ey,canonicalMfgDate,packing,Number(purchaseRate)||0,Number(mrp)||0,Number(sellingRate)||0,Number(markup)||0,commercial.schemeBuyQty,commercial.schemeFreeQty,qty,now,now);
       }
       if(normalizedSource==='opening_stock'){
         db.prepare('UPDATE items SET openingStock=COALESCE(openingStock,0)+?,currentStock=COALESCE(currentStock,0)+?,updatedAt=? WHERE id=? AND firmId=?').run(qty,qty,now,itemId,firmId);

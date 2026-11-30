@@ -265,6 +265,9 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
         batchNumber=cellStr(row[22]); mfgDate=cellStr(row[23]); expiryDate=cellStr(row[24]); description=cellStr(row[25]); companyName=cellStr(row[26]);
       }
 
+      // Service rows are non-stock items: enforce Unit 1 only before validation/preview.
+      if(String(type||'PRODUCT').toUpperCase()==='SERVICE'){unit2Short='';convFactor=1;minStock=0;openStock=0;batchNumber='';mfgDate='';expiryDate='';packing='';}
+
       // Skip completely empty rows
       if (!name && !unit1Short && !cellStr(row[8])) continue;
 
@@ -357,7 +360,7 @@ router.post('/items/commit', (req: Request, res: Response) => {
         const decimalEnabled = d.decimalEnabled === true || d.decimalEnabled === 1 || String(d.decimalEnabled||'').toLowerCase() === 'yes' ? 1 : 0;
         assertItemQuantityPrecision({name:d.name,decimalEnabled}, d.openStock ?? 0, 'Opening stock');
         assertItemQuantityPrecision({name:d.name,decimalEnabled}, d.minStockLevel ?? d.minStock ?? 0, 'Minimum stock level');
-        const existing = allowDuplicateItems ? null : db.prepare('SELECT id FROM items WHERE firmId = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND isActive=1 LIMIT 1').get(firmId, d.name) as any;
+        const existing = allowDuplicateItems ? null : db.prepare('SELECT id,type,currentStock FROM items WHERE firmId = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND isActive=1 LIMIT 1').get(firmId, d.name) as any;
         const normalizedBarcode = cellStr(d.barcode).trim().toLowerCase();
         if (normalizedBarcode) {
           const duplicateBarcode = db.prepare("SELECT id FROM items WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(firmId, normalizedBarcode) as any;
@@ -371,6 +374,10 @@ router.post('/items/commit', (req: Request, res: Response) => {
 
         if (existing) {
           if (!overwriteExisting) { skipped++; db.exec(`RELEASE SAVEPOINT ${savepoint}`); continue; }
+          if(String(d.type||'PRODUCT').toUpperCase()==='SERVICE' && String(existing.type||'PRODUCT').toUpperCase()!=='SERVICE') {
+            const batchStock:any=db.prepare('SELECT COALESCE(SUM(CASE WHEN quantity>0 THEN quantity ELSE 0 END),0) qty FROM inventory_batches WHERE itemId=? AND firmId=?').get(existing.id,firmId);
+            if(Number(existing.currentStock||0)>0 || Number(batchStock?.qty||0)>0) throw new Error('Reduce existing product and batch stock to zero before changing it to a Service item.');
+          }
           updateStmt.run(
             d.type, d.hsnCode, d.itemCode, d.itemCode || null, d.barcode || null, d.description,
             d.categoryId || null, d.companyId || null, d.unitId || null, d.secondaryUnitId || null,
@@ -567,7 +574,7 @@ router.post('/opening-stock/preview', upload.single('file'), (req: Request,res: 
     const rows=XLSX.utils.sheet_to_json(ws,{defval:''}) as any[];
     // Load the firm-scoped item master once. Matching is by normalized item name,
     // never by Excel row position. Item Code only disambiguates duplicate names.
-    const allItems=db.prepare('SELECT id,name,itemCode,isActive FROM items WHERE firmId=? ORDER BY id').all(firmId) as any[];
+    const allItems=db.prepare('SELECT id,name,itemCode,isActive,type FROM items WHERE firmId=? ORDER BY id').all(firmId) as any[];
     const activeItems=allItems.filter((x:any)=>Number(x.isActive)!==0);
     const out=rows.map((r:any,i:number)=>{
       const name=cellStr(r['Item Name*']||r['Item Name']);
@@ -609,7 +616,7 @@ router.post('/opening-stock/commit',(req:Request,res:Response)=>{
     const now=new Date().toISOString();
     const tx=db.transaction(()=>{
       const sums=new Map<string,number>();
-      const allFirmItems=db.prepare('SELECT id,name,itemCode,isActive FROM items WHERE firmId=? ORDER BY id').all(firmId) as any[];
+      const allFirmItems=db.prepare('SELECT id,name,itemCode,isActive,type FROM items WHERE firmId=? ORDER BY id').all(firmId) as any[];
       const activeItems=allFirmItems.filter((x:any)=>Number(x.isActive)!==0);
       const itemByNameAndCode=new Map<string,string>();
       for(const r of ok){
@@ -641,6 +648,8 @@ router.post('/opening-stock/commit',(req:Request,res:Response)=>{
           }
           itemByNameAndCode.set(mappingKey,itemId);
         }
+        const resolvedItem=allFirmItems.find((x:any)=>String(x.id)===String(itemId));
+        if(String(resolvedItem?.type||'PRODUCT').toUpperCase()==='SERVICE')throw new Error(`Service item "${resolvedItem?.name||rowName}" does not accept Opening Stock.`);
         sums.set(itemId,(sums.get(itemId)||0)+Number(r.quantity||0));
         r.__resolvedItemId=itemId;
       }

@@ -6,10 +6,8 @@ const router = Router();
 
 
 // Resolve an item barcode for billing. The item master is authoritative for
-// barcode identity; batch selection remains a separate concern because legacy
-// inventory_batches do not have a barcode column. If exactly one active batch
-// exists it is returned as a convenience, otherwise the frontend can prompt
-// for the batch using /batches.
+// barcode identity. Batch barcode is resolved first to the exact batch; master
+// item barcode/code remains the fallback for products without a batch barcode.
 router.get('/barcode/resolve', (req: Request, res: Response) => {
   try {
     const firmId = String(req.query.firmId || '').trim();
@@ -17,33 +15,41 @@ router.get('/barcode/resolve', (req: Request, res: Response) => {
     if (!firmId) return res.status(400).json({ error: 'firmId is required' });
     if (!barcode) return res.status(400).json({ error: 'barcode is required' });
 
-    const item:any = db.prepare(`
+    const selectedItemId = String(req.query.itemId || '').trim();
+    const batchMatch:any = db.prepare(`SELECT i.*,u.shortName AS unitShortName,b.id batchId,b.batchNumber,b.barcode batchBarcode,b.expiryMonth,b.expiryYear,b.mfgDate,b.mrp batchMrp,b.sellingRate batchSellingRate,b.quantity batchQuantity
+      FROM inventory_batches b JOIN items i ON i.id=b.itemId LEFT JOIN units u ON u.id=i.unitId
+      WHERE b.firmId=? AND lower(trim(COALESCE(b.barcode,'')))=lower(?) AND i.isActive=1 AND (?='' OR i.id=?)
+      ORDER BY CASE WHEN b.quantity>0 THEN 0 ELSE 1 END,b.updatedAt DESC LIMIT 1`).get(firmId,barcode,selectedItemId,selectedItemId) as any;
+    if(batchMatch){
+      return res.json({success:true,data:{item:{...batchMatch,unit:batchMatch.unitShortName||''},batch:{id:batchMatch.batchId,batchNumber:batchMatch.batchNumber,barcode:batchMatch.batchBarcode,expiryMonth:batchMatch.expiryMonth,expiryYear:batchMatch.expiryYear,mfgDate:batchMatch.mfgDate,mrp:batchMatch.batchMrp,sellingRate:batchMatch.batchSellingRate,quantity:batchMatch.batchQuantity},batchCount:1,availableStock:Number(batchMatch.batchQuantity||0),matches:[],ambiguous:false,barcode}});
+    }
+    const matches:any[] = db.prepare(`
       SELECT i.*, u.shortName AS unitShortName
       FROM items i
       LEFT JOIN units u ON u.id=i.unitId
       WHERE i.firmId=? AND i.isActive=1
-        AND (TRIM(COALESCE(i.barcode,''))=? OR TRIM(COALESCE(i.itemCode,''))=? OR TRIM(COALESCE(i.sku,''))=?)
-      LIMIT 1
-    `).get(firmId, barcode, barcode, barcode);
-    if (!item) return res.status(404).json({ error: 'Barcode/item code not found' });
+        AND (lower(trim(COALESCE(i.barcode,'')))=lower(?) OR lower(trim(COALESCE(i.itemCode,'')))=lower(?) OR lower(trim(COALESCE(i.sku,'')))=lower(?))
+        AND (?='' OR i.id=?)
+      ORDER BY CASE WHEN lower(trim(COALESCE(i.barcode,'')))=lower(?) THEN 0 ELSE 1 END, i.name COLLATE NOCASE, i.id
+    `).all(firmId, barcode, barcode, barcode, selectedItemId, selectedItemId, barcode) as any[];
+    if (!matches.length) return res.status(404).json({ error: 'Barcode/item code not found' });
 
-    const batches:any[] = db.prepare(`
-      SELECT * FROM inventory_batches
-      WHERE firmId=? AND itemId=?
-      ORDER BY CASE WHEN quantity>0 THEN 0 ELSE 1 END, updatedAt DESC
-    `).all(firmId, item.id) as any[];
-    const batch = batches.length === 1 ? batches[0] : null;
-    const availableStock = batch ? Number(batch.quantity || 0) : Number(item.currentStock || 0);
-
-    res.json({
-      success:true,
-      data:{
-        item:{...item, unit:item.unitShortName || ''},
-        batch: batch ? {...batch, barcode: item.barcode || barcode} : null,
-        batchCount:batches.length,
-        availableStock
-      }
+    const candidates = matches.map((item:any) => {
+      const batches:any[] = db.prepare(`
+        SELECT * FROM inventory_batches
+        WHERE firmId=? AND itemId=?
+        ORDER BY CASE WHEN quantity>0 THEN 0 ELSE 1 END, updatedAt DESC
+      `).all(firmId, item.id) as any[];
+      const batch = batches.length === 1 ? batches[0] : null;
+      const availableStock = batch ? Number(batch.quantity || 0) : Number(item.currentStock || 0);
+      return { item:{...item, unit:item.unitShortName || ''}, batch: batch ? {...batch, barcode:batch.barcode || ''} : null, batchCount:batches.length, availableStock };
     });
+
+    if (!selectedItemId && candidates.length > 1) {
+      return res.json({ success:true, data:{ matches:candidates.map(x=>({...x.item, availableStock:x.availableStock, batchCount:x.batchCount})), ambiguous:true, barcode } });
+    }
+    const selected = candidates[0];
+    res.json({ success:true, data:{ ...selected, matches:candidates.map(x=>({...x.item, availableStock:x.availableStock, batchCount:x.batchCount})), ambiguous:false } });
   } catch (err:any) {
     res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.' });
   }
@@ -82,12 +88,13 @@ router.post('/validate-document', (req: Request, res: Response) => {
       if (!line?.itemId) continue;
 
       const item:any = db.prepare(
-        'SELECT id,name,currentStock,decimalEnabled FROM items WHERE id=? AND firmId=? AND isActive=1'
+        'SELECT id,name,type,currentStock,decimalEnabled FROM items WHERE id=? AND firmId=? AND isActive=1'
       ).get(line.itemId, firmId);
 
       if (!item) {
         return res.json({ success:true, data:{valid:false,message:`Item not found or inactive: ${line.name || line.itemId}`} });
       }
+      if (String(item.type||'PRODUCT').toUpperCase()==='SERVICE') continue;
 
       const qty = Math.max(0, Number(line.quantity || 0));
       const freeQty = Math.max(0, Number(line.freeQuantity || 0));

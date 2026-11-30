@@ -276,6 +276,7 @@ router.post('/physical', (req: Request, res: Response) => {
       let changed = 0;
       for (const line of items) {
         const item: any = itemForFirm(String(firmId), line.itemId, 'Item');
+        if(String(item.type||'PRODUCT').toUpperCase()==='SERVICE') throw new Error(`Service item ${item.name} is excluded from Physical Stock.`);
         const book = storeQty(String(firmId), item.id, gid);
         const actual = nonNegative(line.actualQty, `Actual quantity for ${item.name}`);
         assertItemQuantityPrecision(item, actual, 'Physical stock');

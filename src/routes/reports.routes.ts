@@ -779,7 +779,7 @@ const REPORT_LABELS: Record<string,string> = {
   sales_analysis:'Sales Analysis', pending_order:'Pending Order', purchase_register:'Purchase - Register (All)',
   purchase_party:'Purchase - Party Wise', purchase_analysis:'Purchase Analysis', purchase_pending:'Pending Purchase Order',
   minimum_stock:'Minimum Stock', maximum_stock:'Maximum Stock', batch_stock:'Batch-Wise Stock', batch_expiry:'Batch & Expiry', item_aging:'Item Aging', party_aging:'Party Aging',
-  gross_profit:'Gross Profit', revenue:'Revenue Overview', top_items:'Top Items', top_clients:'Top Clients',
+  gross_profit:'Gross Profit', revenue:'Revenue Overview', top_items:'Top Items', top_clients:'Top Clients', mode_of_payment:'Mode of Payment', service_sales:'Service Sales',
   gstr1:'GSTR-1', gstr3b:'GSTR-3B', gstr9:'GSTR-9 (Annual)', gstr4:'GSTR-4 (Annual)', cmp08:'CMP-08 (Quarterly)', gstr2b_recon:'GSTR-2B / ITC Reconciliation', gst_register:'GST Tax Register'
 };
 
@@ -900,6 +900,39 @@ function partyAgingReport(firmId:string,q:any) {
 function genericReport(firmId:string, reportId:string, q:any) {
   const sales=['sale_invoice','sale_return']; const purchases=['purchase_invoice','purchase_return'];
   switch(reportId){
+    case 'mode_of_payment': {
+      const start=String(q.startDate||'0000-01-01'), end=String(q.endDate||'9999-12-31');
+      const paymentRows:any[]=db.prepare(`SELECT p.id paymentId,p.paymentDate date,p.type direction,p.partyName,p.paymentMethod,p.bankId,p.receiptNumber,p.reference,p.description,p.amount paymentAmount,
+        COALESCE(pa.amount,p.amount) amount,COALESCE(d.documentNumber,CASE WHEN p.linkedDocumentId IS NOT NULL THEN 'Linked Bill' ELSE 'Unallocated / Advance' END) billNumber,
+        COALESCE(d.documentType,'') documentType
+        FROM payments p LEFT JOIN payment_allocations pa ON pa.paymentId=p.id AND pa.firmId=p.firmId
+        LEFT JOIN documents d ON d.id=COALESCE(pa.documentId,p.linkedDocumentId) AND d.firmId=p.firmId
+        WHERE p.firmId=? AND COALESCE(p.isDeleted,0)=0 AND p.paymentDate BETWEEN ? AND ?
+          AND (?='' OR p.partyId=?) AND (?='' OR p.partyName LIKE ? OR COALESCE(d.documentNumber,'') LIKE ?)
+        ORDER BY p.paymentDate,p.createdAt,p.id`).all(firmId,start,end,String(q.partyId||''),String(q.partyId||''),String(q.search||''),`%${q.search||''}%`,`%${q.search||''}%`) as any[];
+      const rows=paymentRows.map(r=>{const raw=String(r.paymentMethod||'cash').toLowerCase();const mode=raw.includes('upi')?'UPI':(raw.includes('bank')||r.bankId||['cheque','card','neft','rtgs','imps','transfer'].some(k=>raw.includes(k)))?'Bank':raw==='credit'?'Credit':'Cash';return {...r,modeOfPayment:mode,entryType:'Payment',debit:r.direction==='payment_out'?Number(r.amount||0):0,credit:r.direction==='payment_in'?Number(r.amount||0):0};});
+      const remainderRows:any[]=db.prepare(`SELECT p.id paymentId,p.paymentDate date,p.type direction,p.partyName,p.paymentMethod,p.bankId,p.receiptNumber,p.reference,p.description,p.amount paymentAmount,
+        MAX(0,p.amount-COALESCE(SUM(pa.amount),0)) amount,'Unallocated / Advance' billNumber,'' documentType
+        FROM payments p JOIN payment_allocations pa ON pa.paymentId=p.id AND pa.firmId=p.firmId
+        WHERE p.firmId=? AND COALESCE(p.isDeleted,0)=0 AND p.paymentDate BETWEEN ? AND ?
+          AND (?='' OR p.partyId=?) AND (?='' OR p.partyName LIKE ?)
+        GROUP BY p.id HAVING p.amount-COALESCE(SUM(pa.amount),0)>0.004
+        ORDER BY p.paymentDate,p.createdAt,p.id`).all(firmId,start,end,String(q.partyId||''),String(q.partyId||''),String(q.search||''),`%${q.search||''}%`) as any[];
+      const remainderMapped=remainderRows.map(r=>{const raw=String(r.paymentMethod||'cash').toLowerCase();const mode=raw.includes('upi')?'UPI':(raw.includes('bank')||r.bankId||['cheque','card','neft','rtgs','imps','transfer'].some(k=>raw.includes(k)))?'Bank':raw==='credit'?'Credit':'Cash';return {...r,modeOfPayment:mode,entryType:'Unallocated',debit:r.direction==='payment_out'?Number(r.amount||0):0,credit:r.direction==='payment_in'?Number(r.amount||0):0};});
+      const creditRows:any[]=db.prepare(`SELECT d.id documentId,d.documentDate date,d.documentNumber billNumber,d.documentType,d.partyId,d.partyName,
+        CASE WHEN d.documentType IN ('purchase_invoice','purchase_return') THEN 'Payable' ELSE 'Receivable' END direction,
+        'Credit' modeOfPayment,MAX(0,COALESCE(d.balanceAmount,0)) amount,
+        CASE WHEN d.documentType IN ('purchase_invoice','purchase_return') THEN MAX(0,COALESCE(d.balanceAmount,0)) ELSE 0 END debit,
+        CASE WHEN d.documentType IN ('sale_invoice','sale_return') THEN MAX(0,COALESCE(d.balanceAmount,0)) ELSE 0 END credit,
+        'Credit' paymentMethod,'Unpaid bill balance' description,'Credit' entryType
+        FROM documents d WHERE d.firmId=? AND d.isDeleted=0 AND d.status NOT IN ('hold','draft','cancelled')
+          AND d.documentType IN ('sale_invoice','purchase_invoice') AND d.documentDate BETWEEN ? AND ? AND COALESCE(d.balanceAmount,0)>0
+          AND (?='' OR d.partyId=?) AND (?='' OR d.partyName LIKE ? OR d.documentNumber LIKE ?)
+        ORDER BY d.documentDate,d.documentNumber`).all(firmId,start,end,String(q.partyId||''),String(q.partyId||''),String(q.search||''),`%${q.search||''}%`,`%${q.search||''}%`) as any[];
+      const all=[...rows,...remainderMapped,...creditRows].filter(r=>!q.paymentMethod||String(r.modeOfPayment).toLowerCase()===String(q.paymentMethod).toLowerCase()).filter(r=>q.minAmount===undefined||q.minAmount===''||Number(r.amount)>=Number(q.minAmount)).filter(r=>q.maxAmount===undefined||q.maxAmount===''||Number(r.amount)<=Number(q.maxAmount));
+      return all.sort((a:any,b:any)=>String(b.date||'').localeCompare(String(a.date||'')));
+    }
+    case 'service_sales': return db.prepare(`SELECT d.documentDate,d.documentNumber,d.documentType,d.partyName,di.name itemName,di.unit,di.quantity,di.price,di.discountAmount,di.taxAmount,di.amount,d.total billTotal FROM document_items di JOIN documents d ON d.id=di.documentId JOIN items i ON i.id=di.itemId AND i.firmId=d.firmId WHERE d.firmId=? AND i.type='SERVICE' AND d.isDeleted=0 AND d.status NOT IN ('hold','draft','cancelled') AND d.documentType IN ('sale_invoice','sale_return') AND d.documentDate BETWEEN ? AND ? ${q.partyId?'AND d.partyId=?':''} AND (?='' OR d.partyName LIKE ? OR d.documentNumber LIKE ? OR di.name LIKE ?) ORDER BY d.documentDate DESC,d.documentNumber,di.name`).all(firmId,q.startDate||'0000-01-01',q.endDate||'9999-12-31',...(q.partyId?[q.partyId]:[]),String(q.search||''),`%${q.search||''}%`,`%${q.search||''}%`,`%${q.search||''}%`);
     case 'item_aging': return itemAgingReport(firmId,q);
     case 'party_aging': return partyAgingReport(firmId,q);
     case 'ledger': return docRows(firmId,q,[...sales,...purchases,'expense','other_income']).map((r:any)=>({...r, debit:['purchase_invoice','expense','sale_return'].includes(r.documentType)?r.total:0, credit:['sale_invoice','purchase_return','other_income'].includes(r.documentType)?r.total:0}));

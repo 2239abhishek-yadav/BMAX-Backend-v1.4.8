@@ -94,7 +94,7 @@ router.get('/', (req: Request, res: Response) => {
     const stockStatus = String(req.query.stockStatus || '').trim();
 
     let where = ' WHERE i.firmId = ?';
-    const params: any[] = [firmId];
+    let params: any[] = [firmId];
     if (type) { where += ' AND i.type = ?'; params.push(type); }
     if (categoryId) { where += ' AND i.categoryId = ?'; params.push(categoryId); }
     if (companyId) { where += ' AND i.companyId = ?'; params.push(companyId); }
@@ -102,10 +102,122 @@ router.get('/', (req: Request, res: Response) => {
     // Explicit active=false is reserved for inactive-item views; active=all is an audited admin opt-in.
     if (active === 'all') { /* intentionally include both active and inactive rows */ }
     else { where += ' AND COALESCE(i.isActive,1) = ?'; params.push(active === 'false' ? 0 : 1); }
-    if (search) { where += ' AND (i.name LIKE ? OR i.itemCode LIKE ? OR i.sku LIKE ? OR i.barcode LIKE ?)'; const term=`%${search}%`; params.push(term,term,term,term); }
+    const searchTerm = String(search || '').trim();
+    let searchOrder = '';
+    const fastSearchMode = String(req.query.searchMode || '');
+    const fastSearchTerm = ['fast', 'fastPage'].includes(fastSearchMode) ? searchTerm : '';
+    if (searchTerm && !fastSearchTerm) {
+      where += ' AND (i.name LIKE ? OR i.itemCode LIKE ? OR i.sku LIKE ? OR i.barcode LIKE ?)';
+      const term = `%${searchTerm}%`; params.push(term, term, term, term);
+    }
     if (stockStatus === 'in_stock') where += ' AND COALESCE(i.currentStock,0) > COALESCE(i.minStockLevel,0) AND COALESCE(i.currentStock,0) > 0';
     else if (stockStatus === 'low_stock') where += ' AND COALESCE(i.currentStock,0) > 0 AND COALESCE(i.minStockLevel,0) > 0 AND COALESCE(i.currentStock,0) <= COALESCE(i.minStockLevel,0)';
     else if (stockStatus === 'out_of_stock') where += ' AND COALESCE(i.currentStock,0) <= 0';
+
+    // Fast paginated Item Master search: use independent indexed seeks for
+    // barcode/code/SKU/name, then merge distinct IDs. This preserves real page
+    // counts without the broad OR + LIKE scan on every keypress.
+    if (fastSearchMode === 'fastPage' && fastSearchTerm) {
+      const branches: string[] = [];
+      const branchParams: any[] = [];
+      const addBranch = (column: 'barcode' | 'itemCode' | 'sku' | 'name', value: string, rank: number) => {
+        branches.push(`SELECT i.id, ${rank} AS matchRank FROM items i${where} AND i.${column} ${rank < 3 ? '= ? COLLATE NOCASE' : 'LIKE ? COLLATE NOCASE'}`);
+        branchParams.push(...params, value);
+      };
+      addBranch('barcode', fastSearchTerm, 0);
+      addBranch('itemCode', fastSearchTerm, 1);
+      addBranch('sku', fastSearchTerm, 2);
+      const prefix = `${fastSearchTerm}%`;
+      addBranch('barcode', prefix, 3);
+      addBranch('itemCode', prefix, 4);
+      addBranch('sku', prefix, 5);
+      addBranch('name', prefix, 6);
+      const matchesSql = `SELECT id, MIN(matchRank) AS matchRank FROM (${branches.join(' UNION ALL ')}) AS item_matches GROUP BY id`;
+      const total = Number((db.prepare(`SELECT COUNT(*) AS total FROM (${matchesSql})`).get(...branchParams) as any)?.total || 0);
+      if (total > 0) {
+        const query = `SELECT i.*, c.name as categoryName, u.name as unitName, u.shortName as unitShortName,
+          su.name as secondaryUnitName, su.shortName as secondaryUnitShortName, pu.name as priceUnitName, pu.shortName as priceUnitShortName, ic.name as companyName
+          FROM items i JOIN (${matchesSql}) fm ON fm.id = i.id
+          LEFT JOIN categories c ON i.categoryId = c.id LEFT JOIN units u ON i.unitId = u.id
+          LEFT JOIN units su ON i.secondaryUnitId = su.id LEFT JOIN units pu ON i.priceUnitId = pu.id AND pu.firmId = i.firmId
+          LEFT JOIN item_companies ic ON i.companyId = ic.id
+          WHERE i.firmId = ? ORDER BY fm.matchRank ASC, i.name COLLATE NOCASE ASC, i.id ASC LIMIT ? OFFSET ?`;
+        const rows = db.prepare(query).all(...branchParams, firmId, limit, offset);
+        return res.json({ success: true, data: rows, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)), hasPrevious: page > 1, hasNext: offset + rows.length < total } });
+      }
+      if (fastSearchTerm.length >= 3) {
+        const term = `%${fastSearchTerm}%`;
+        const fallbackWhere = `${where} AND (i.name LIKE ? OR i.itemCode LIKE ? OR i.sku LIKE ? OR i.barcode LIKE ?)`;
+        const fallbackParams = [...params, term, term, term, term];
+        const fallbackTotal = Number((db.prepare(`SELECT COUNT(*) AS total FROM items i${fallbackWhere}`).get(...fallbackParams) as any)?.total || 0);
+        const fallbackQuery = `SELECT i.*, c.name as categoryName, u.name as unitName, u.shortName as unitShortName,
+          su.name as secondaryUnitName, su.shortName as secondaryUnitShortName, pu.name as priceUnitName, pu.shortName as priceUnitShortName, ic.name as companyName
+          FROM items i LEFT JOIN categories c ON i.categoryId = c.id LEFT JOIN units u ON i.unitId = u.id
+          LEFT JOIN units su ON i.secondaryUnitId = su.id LEFT JOIN units pu ON i.priceUnitId = pu.id AND pu.firmId = i.firmId
+          LEFT JOIN item_companies ic ON i.companyId = ic.id${fallbackWhere}
+          ORDER BY i.name COLLATE NOCASE ASC, i.id ASC LIMIT ? OFFSET ?`;
+        const rows = db.prepare(fallbackQuery).all(...fallbackParams, limit, offset);
+        return res.json({ success: true, data: rows, pagination: { page, limit, total: fallbackTotal, totalPages: Math.max(1, Math.ceil(fallbackTotal / limit)), hasPrevious: page > 1, hasNext: offset + rows.length < fallbackTotal } });
+      }
+      return res.json({ success: true, data: [], pagination: { page, limit, total: 0, totalPages: 1, hasPrevious: page > 1, hasNext: false } });
+    }
+
+    // Fast item typeahead: each exact/prefix lookup is a separate indexed seek.
+    // A single OR + COUNT query can scan the entire firm's catalogue (50k–500k rows)
+    // on every keypress. Keep candidate reads bounded and preserve exact-code priority.
+    if (fastSearchTerm) {
+      const candidateLimit = Math.min(120, Math.max(limit + offset, 50));
+      const rankedIds = new Map<string, number>();
+      const readCandidates = (column: 'barcode' | 'itemCode' | 'sku' | 'name', value: string, exact: boolean, rank: number) => {
+        const predicate = exact ? `i.${column} = ? COLLATE NOCASE` : `i.${column} LIKE ? COLLATE NOCASE`;
+        const rows = db.prepare(`SELECT i.id FROM items i${where} AND ${predicate} ORDER BY i.${column} COLLATE NOCASE ASC, i.id ASC LIMIT ?`).all(...params, value, candidateLimit) as any[];
+        rows.forEach((row:any) => {
+          const id = String(row?.id || '');
+          if (id && (!rankedIds.has(id) || rank < Number(rankedIds.get(id)))) rankedIds.set(id, rank);
+        });
+      };
+      // Exact barcode/code/SKU matches come first, followed by indexed prefixes.
+      readCandidates('barcode', fastSearchTerm, true, 0);
+      readCandidates('itemCode', fastSearchTerm, true, 1);
+      readCandidates('sku', fastSearchTerm, true, 2);
+      const prefix = `${fastSearchTerm}%`;
+      readCandidates('barcode', prefix, false, 3);
+      readCandidates('itemCode', prefix, false, 4);
+      readCandidates('sku', prefix, false, 5);
+      readCandidates('name', prefix, false, 6);
+
+      // Preserve legacy contains-search for longer terms only when no indexed
+      // exact/prefix candidate exists. This is a one-off fallback, not the normal
+      // per-keystroke path; callers remain debounced and request-sequence guarded.
+      if (!rankedIds.size && fastSearchTerm.length >= 3) {
+        const term = `%${fastSearchTerm}%`;
+        const fallbackWhere = `${where} AND (i.name LIKE ? OR i.itemCode LIKE ? OR i.sku LIKE ? OR i.barcode LIKE ?)`;
+        const fallback = db.prepare(`SELECT i.*, c.name as categoryName, u.name as unitName, u.shortName as unitShortName,
+          su.name as secondaryUnitName, su.shortName as secondaryUnitShortName, pu.name as priceUnitName, pu.shortName as priceUnitShortName, ic.name as companyName
+          FROM items i LEFT JOIN categories c ON i.categoryId = c.id LEFT JOIN units u ON i.unitId = u.id
+          LEFT JOIN units su ON i.secondaryUnitId = su.id LEFT JOIN units pu ON i.priceUnitId = pu.id AND pu.firmId = i.firmId
+          LEFT JOIN item_companies ic ON i.companyId = ic.id${fallbackWhere}
+          ORDER BY i.name COLLATE NOCASE ASC, i.id ASC LIMIT ?`).all(...params, term, term, term, term, Math.max(limit, 50)) as any[];
+        return res.json({ success: true, data: fallback, pagination: { page, limit, total: fallback.length, totalPages: 1, hasPrevious: page > 1, hasNext: fallback.length >= Math.max(limit, 50) } });
+      }
+      if (!rankedIds.size) return res.json({ success: true, data: [], pagination: { page, limit, total: 0, totalPages: 1, hasPrevious: page > 1, hasNext: false } });
+      const ids = [...rankedIds.keys()];
+      const placeholders = ids.map(() => '?').join(',');
+      const fullRows = db.prepare(`SELECT i.*, c.name as categoryName, u.name as unitName, u.shortName as unitShortName,
+        su.name as secondaryUnitName, su.shortName as secondaryUnitShortName, pu.name as priceUnitName, pu.shortName as priceUnitShortName, ic.name as companyName
+        FROM items i LEFT JOIN categories c ON i.categoryId = c.id
+        LEFT JOIN units u ON i.unitId = u.id LEFT JOIN units su ON i.secondaryUnitId = su.id
+        LEFT JOIN units pu ON i.priceUnitId = pu.id AND pu.firmId = i.firmId
+        LEFT JOIN item_companies ic ON i.companyId = ic.id
+        WHERE i.firmId = ? AND i.id IN (${placeholders})`).all(firmId, ...ids) as any[];
+      const rowById = new Map(fullRows.map((row:any) => [String(row.id), row]));
+      const ordered = ids.map(id => ({ id, rank: Number(rankedIds.get(id) || 0), row: rowById.get(id) }))
+        .filter(entry => !!entry.row)
+        .sort((a,b) => a.rank - b.rank || String(a.row.name || '').localeCompare(String(b.row.name || ''), undefined, { sensitivity: 'base' }))
+        .map(entry => entry.row);
+      const pageRows = ordered.slice(offset, offset + limit);
+      return res.json({ success: true, data: pageRows, pagination: { page, limit, total: ordered.length, totalPages: Math.max(1, Math.ceil(ordered.length / limit)), hasPrevious: page > 1, hasNext: ordered.length > offset + limit || [...rankedIds.values()].some(rank => rank >= 0) && ids.length >= candidateLimit } });
+    }
 
     const total = paginated
       ? Number((db.prepare(`SELECT COUNT(*) AS total FROM items i${where}`).get(...params) as any)?.total || 0)
@@ -116,7 +228,7 @@ router.get('/', (req: Request, res: Response) => {
       LEFT JOIN units u ON i.unitId = u.id
       LEFT JOIN units su ON i.secondaryUnitId = su.id
       LEFT JOIN item_companies ic ON i.companyId = ic.id${where}
-      ORDER BY i.name COLLATE NOCASE ASC, i.id ASC`;
+      ORDER BY ${searchOrder}i.name COLLATE NOCASE ASC, i.id ASC`;
     const items = paginated
       ? db.prepare(`${query} LIMIT ? OFFSET ?`).all(...params, limit, offset)
       : db.prepare(query).all(...params);
@@ -168,8 +280,9 @@ router.put('/:id/opening-stock', (req: Request, res: Response) => {
     const firmId = String(req.body.firmId || '').trim();
     const openingStock = Math.max(0, Number(req.body.openingStock) || 0);
     if (!firmId) return res.status(400).json({ error: 'firmId required' });
-    const item = db.prepare('SELECT id, firmId, openingStock, currentStock FROM items WHERE id=?').get(req.params.id) as any;
+    const item = db.prepare('SELECT id, firmId, type, openingStock, currentStock FROM items WHERE id=?').get(req.params.id) as any;
     if (!item || item.firmId !== firmId) return res.status(404).json({ error: 'Item not found' });
+    if (String(item.type||'PRODUCT').toUpperCase()==='SERVICE') return res.status(400).json({ error: 'Service items do not use Opening Stock.' });
     const oldOpening = Number(item.openingStock || 0);
     const delta = openingStock - oldOpening;
     const tx = db.transaction(() => {
@@ -198,6 +311,8 @@ router.get('/:id', (req: Request, res: Response) => {
       LEFT JOIN item_companies ic ON i.companyId = ic.id
       WHERE i.id = ?`).get(req.params.id);
     if (!item) return res.status(404).json({ error: 'Item not found' });
+    const requestedFirmId = String(req.query.firmId || '').trim();
+    if (requestedFirmId && String((item as any).firmId) !== requestedFirmId) return res.status(403).json({ error: 'Item does not belong to firm' });
     res.json({ success: true, data: item });
   } catch (err: any) {
     res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
@@ -223,6 +338,11 @@ router.post('/', (req: Request, res: Response) => {
 
     if (!firmId || !name) return res.status(400).json({ error: 'firmId and name are required' });
     // Opening stock is entered only through Opening Stock / Excel import, never Item Creation.
+    const normalizedType = String(type || 'PRODUCT').toUpperCase()==='SERVICE' ? 'SERVICE' : 'PRODUCT';
+    const effectiveSecondaryUnitId = normalizedType==='SERVICE' ? null : secondaryUnitId;
+    const effectiveMinStock = normalizedType==='SERVICE' ? 0 : Number(minStockLevel)||0;
+    const effectiveBatchTracking = normalizedType==='SERVICE' ? 0 : (enableBatchTracking ? 1 : 0);
+    const effectiveSerialTracking = normalizedType==='SERVICE' ? 0 : (enableSerialTracking ? 1 : 0);
     const openingStock = 0;
     const manufacturingEnabled = getVisibilitySettings(String(firmId)).manufacturing !== false;
     const effectiveItemRole = manufacturingEnabled && ['RAW_MATERIAL','FINISHED_GOOD'].includes(itemRole) ? itemRole : 'FINISHED_GOOD';
@@ -235,7 +355,7 @@ router.post('/', (req: Request, res: Response) => {
     const normalizedName = String(name).trim();
     const precisionItem = { name: normalizedName, decimalEnabled: decimalEnabled ? 1 : 0 };
     assertItemQuantityPrecision(precisionItem, openingStock, 'Opening stock');
-    assertItemQuantityPrecision(precisionItem, minStockLevel, 'Minimum stock level');
+    assertItemQuantityPrecision(precisionItem, effectiveMinStock, 'Minimum stock level');
     // Item names may be similar/duplicate. Item Code is the identity field and is
     // unique by default; the firm can explicitly allow duplicate codes in Settings.
     const allowDuplicateCode = db.prepare("SELECT settingValue FROM firm_settings WHERE firmId=? AND settingType='items' AND settingKey='allowDuplicateItemCode'").get(firmId) as any;
@@ -256,13 +376,13 @@ router.post('/', (req: Request, res: Response) => {
 
     // Unit 2 (secondary/larger unit) is optional, but if provided it must have a
     // sensible conversion quantity into Unit 1 (base) — e.g. 1 Strip = 10 Tablets.
-    const convFactor = secondaryUnitId ? (parseFloat(conversionFactor) || 1) : 1;
-    if (secondaryUnitId && convFactor <= 0) {
+    const convFactor = effectiveSecondaryUnitId ? (parseFloat(conversionFactor) || 1) : 1;
+    if (effectiveSecondaryUnitId && convFactor <= 0) {
       return res.status(400).json({ error: 'Conversion quantity must be greater than 0' });
     }
     const itemPriceSettings = getModuleSettings(String(firmId), 'items');
-    const effectivePriceUnitId = String(priceUnitId || (itemPriceSettings.priceUnitBasisEnabled && itemPriceSettings.priceUnitBasis === 'unit2' && secondaryUnitId ? secondaryUnitId : unitId) || '');
-    if (effectivePriceUnitId && ![String(unitId || ''), String(secondaryUnitId || '')].includes(effectivePriceUnitId)) return res.status(400).json({ error: 'Price unit must be Unit 1 or Unit 2 for this item' });
+    const effectivePriceUnitId = String(normalizedType==='SERVICE' ? (unitId||'') : (priceUnitId || (itemPriceSettings.priceUnitBasisEnabled && itemPriceSettings.priceUnitBasis === 'unit2' && effectiveSecondaryUnitId ? effectiveSecondaryUnitId : unitId) || ''));
+    if (effectivePriceUnitId && ![String(unitId || ''), String(effectiveSecondaryUnitId || '')].includes(effectivePriceUnitId)) return res.status(400).json({ error: 'Price unit must be Unit 1 or Unit 2 for this item' });
 
     db.prepare(`
       INSERT INTO items (id, firmId, name, type, itemRole, hsnCode, itemCode, accessionCode, sku, barcode, description, imageUrl,
@@ -273,12 +393,12 @@ router.post('/', (req: Request, res: Response) => {
         enableBatchTracking, enableSerialTracking, isActive, isFavorite, allowNegativeStock, decimalEnabled,
         createdAt, updatedAt)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, firmId, name, type, effectiveItemRole, hsnCode, itemCode, accessionCode || null, sku || null, normalizedBarcode || null, description, imageUrl,
-      categoryId, companyId, unitId, secondaryUnitId || null, convFactor, effectivePriceUnitId || null,
+    `).run(id, firmId, name, normalizedType, effectiveItemRole, hsnCode, itemCode, accessionCode || null, sku || null, normalizedBarcode || null, description, imageUrl,
+      categoryId, companyId, unitId, effectiveSecondaryUnitId || null, convFactor, effectivePriceUnitId || null,
       normalizedMrp, salePrice, salePriceTaxInclusive ? 1 : 0,
       saleDiscount, saleDiscountType, purchasePrice, purchasePriceTaxInclusive ? 1 : 0,
-      normalizedTaxRate, openingStock, openingStock, minStockLevel, location, batchNumber, expiryDate, packing,
-      enableBatchTracking ? 1 : 0, enableSerialTracking ? 1 : 0,
+      normalizedTaxRate, openingStock, openingStock, effectiveMinStock, location, normalizedType==='SERVICE'?null:batchNumber, normalizedType==='SERVICE'?null:expiryDate, packing,
+      effectiveBatchTracking, effectiveSerialTracking,
       isActive ? 1 : 0, isFavorite ? 1 : 0, allowNegativeStock ? 1 : 0, decimalEnabled ? 1 : 0, now, now);
 
     // Opening stock entered while creating an item belongs to the firm's default
@@ -316,8 +436,16 @@ router.put('/:id', (req: Request, res: Response) => {
       enableBatchTracking, enableSerialTracking, isActive, isFavorite, allowNegativeStock, decimalEnabled
     } = req.body;
 
-    const convFactor = secondaryUnitId ? (parseFloat(conversionFactor) || 1) : 1;
-    if (secondaryUnitId && convFactor <= 0) {
+    const currentTypeRow:any=db.prepare('SELECT type,currentStock FROM items WHERE id=? AND firmId=?').get(req.params.id,req.body.firmId);
+    const activeBatchStock:any=db.prepare('SELECT COALESCE(SUM(CASE WHEN quantity>0 THEN quantity ELSE 0 END),0) qty FROM inventory_batches WHERE itemId=? AND firmId=?').get(req.params.id,req.body.firmId);
+    const normalizedType = String(type || currentTypeRow?.type || 'PRODUCT').toUpperCase()==='SERVICE' ? 'SERVICE' : 'PRODUCT';
+    if(normalizedType==='SERVICE' && String(currentTypeRow?.type||'PRODUCT').toUpperCase()!=='SERVICE' && (Number(currentTypeRow?.currentStock||0)>0 || Number(activeBatchStock?.qty||0)>0)) return res.status(409).json({error:'Reduce existing product and batch stock to zero before changing it to a Service item.'});
+    const effectiveSecondaryUnitId = normalizedType==='SERVICE' ? null : secondaryUnitId;
+    const effectiveMinStock = normalizedType==='SERVICE' ? 0 : Number(minStockLevel)||0;
+    const effectiveBatchTracking = normalizedType==='SERVICE' ? 0 : (enableBatchTracking ? 1 : 0);
+    const effectiveSerialTracking = normalizedType==='SERVICE' ? 0 : (enableSerialTracking ? 1 : 0);
+    const convFactor = effectiveSecondaryUnitId ? (parseFloat(conversionFactor) || 1) : 1;
+    if (effectiveSecondaryUnitId && convFactor <= 0) {
       return res.status(400).json({ error: 'Conversion quantity must be greater than 0' });
     }
 
@@ -335,14 +463,14 @@ router.put('/:id', (req: Request, res: Response) => {
     const normalizedMrp = mrpSetting ? Number(mrp ?? 0) : existingMrp;
     if (!Number.isFinite(normalizedMrp) || normalizedMrp < 0) return res.status(400).json({ error: 'MRP cannot be negative' });
     const precisionItem = { name: normalizedName, decimalEnabled: decimalEnabled ? 1 : 0 };
-    const current:any = db.prepare('SELECT name,openingStock,minStockLevel,unitId,secondaryUnitId,priceUnitId FROM items WHERE id=? AND firmId=?').get(req.params.id, req.body.firmId);
-    const requestedPriceUnitId = String(priceUnitId || current?.priceUnitId || unitId || current?.unitId || '');
-    const allowedPriceUnitIds = [String(unitId || current?.unitId || ''), String(secondaryUnitId || '')].filter(Boolean);
+    const current:any = db.prepare('SELECT name,openingStock,minStockLevel,unitId,secondaryUnitId,priceUnitId,type FROM items WHERE id=? AND firmId=?').get(req.params.id, req.body.firmId);
+    const requestedPriceUnitId = String(normalizedType==='SERVICE' ? (unitId||current?.unitId||'') : (priceUnitId || current?.priceUnitId || unitId || current?.unitId || ''));
+    const allowedPriceUnitIds = [String(unitId || current?.unitId || ''), String(effectiveSecondaryUnitId || '')].filter(Boolean);
     // If Unit 2 is removed, keep the canonical Unit 1 prices unchanged and
     // safely re-label their basis as Unit 1 instead of blocking the item edit.
     const effectivePriceUnitId = allowedPriceUnitIds.includes(requestedPriceUnitId) ? requestedPriceUnitId : String(unitId || current?.unitId || '');
     assertItemQuantityPrecision(precisionItem, current?.openingStock ?? 0, 'Opening stock');
-    assertItemQuantityPrecision(precisionItem, minStockLevel ?? 0, 'Minimum stock level');
+    assertItemQuantityPrecision(precisionItem, effectiveMinStock, 'Minimum stock level');
     const allowDuplicateCode = db.prepare("SELECT settingValue FROM firm_settings WHERE firmId=? AND settingType='items' AND settingKey='allowDuplicateItemCode'").get(req.body.firmId) as any;
     if (itemCode && String(allowDuplicateCode?.settingValue) !== 'true') {
       const duplicateCode = db.prepare('SELECT id FROM items WHERE firmId=? AND id<>? AND LOWER(TRIM(itemCode))=LOWER(?) AND isActive=1 LIMIT 1').get(req.body.firmId, req.params.id, String(itemCode).trim()) as any;
@@ -367,12 +495,12 @@ router.put('/:id', (req: Request, res: Response) => {
         minStockLevel=?, location=?, batchNumber=?, expiryDate=?, packing=?,
         enableBatchTracking=?, enableSerialTracking=?, isActive=?, isFavorite=?,
         allowNegativeStock=?, decimalEnabled=?, updatedAt=? WHERE id=?
-    `).run(name, type, effectiveItemRole, hsnCode, itemCode, accessionCode || null, sku, normalizedBarcode || null, description, imageUrl,
-      categoryId, companyId, unitId, secondaryUnitId || null, convFactor, effectivePriceUnitId || null,
+    `).run(name, normalizedType, effectiveItemRole, hsnCode, itemCode, accessionCode || null, sku, normalizedBarcode || null, description, imageUrl,
+      categoryId, companyId, unitId, effectiveSecondaryUnitId || null, convFactor, effectivePriceUnitId || null,
       normalizedMrp, salePrice, salePriceTaxInclusive ? 1 : 0,
       saleDiscount, saleDiscountType, purchasePrice, purchasePriceTaxInclusive ? 1 : 0,
-      normalizedTaxRate, minStockLevel, location, batchNumber, expiryDate, packing,
-      enableBatchTracking ? 1 : 0, enableSerialTracking ? 1 : 0,
+      normalizedTaxRate, effectiveMinStock, location, normalizedType==='SERVICE'?null:batchNumber, normalizedType==='SERVICE'?null:expiryDate, packing,
+      effectiveBatchTracking, effectiveSerialTracking,
       isActive ? 1 : 0, isFavorite ? 1 : 0, allowNegativeStock ? 1 : 0, decimalEnabled ? 1 : 0, now, req.params.id);
 
     const item = db.prepare('SELECT * FROM items WHERE id = ?').get(req.params.id);

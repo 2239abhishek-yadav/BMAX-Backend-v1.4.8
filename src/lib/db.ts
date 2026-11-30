@@ -341,6 +341,7 @@ export function initializeDatabase() {
       amount REAL NOT NULL DEFAULT 0,
       batchId TEXT,
       batchNumber TEXT,
+      batchBarcode TEXT,
       expiryDate TEXT,
       expiryMonth INTEGER,
       expiryYear INTEGER,
@@ -364,6 +365,7 @@ export function initializeDatabase() {
       firmId TEXT NOT NULL,
       itemId TEXT NOT NULL,
       batchNumber TEXT,
+      barcode TEXT,
       expiryDate TEXT,
       expiryMonth INTEGER,
       expiryYear INTEGER,
@@ -425,6 +427,7 @@ export function initializeDatabase() {
       secondaryUnitId TEXT,
       price REAL NOT NULL DEFAULT 0,
       taxRate REAL DEFAULT 0,
+      gstPriceMode TEXT DEFAULT 'exclusive',
       taxAmount REAL DEFAULT 0,
       amount REAL NOT NULL DEFAULT 0,
       batchId TEXT,
@@ -1027,6 +1030,17 @@ export function initializeDatabase() {
     db.exec('CREATE INDEX IF NOT EXISTS idx_items_company ON items(firmId, companyId)');
   } catch (e) { console.warn('[DB] item-company migration skipped:', e); }
 
+  // Large-catalog lookup indexes (additive; safe for existing firm databases).
+  // These support typeahead exact/prefix searches without downloading or scanning
+  // the entire item master in the renderer on every keystroke.
+  try {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_items_firm_name_nocase ON items(firmId, name COLLATE NOCASE)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_items_firm_code_nocase ON items(firmId, itemCode COLLATE NOCASE)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_items_firm_sku_nocase ON items(firmId, sku COLLATE NOCASE)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_items_firm_barcode_nocase ON items(firmId, barcode COLLATE NOCASE)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_items_firm_active_name ON items(firmId, isActive, name COLLATE NOCASE)');
+  } catch (e) { console.warn('[DB] large-catalog item indexes skipped:', (e as any)?.message || e); }
+
   // Additive migration for the optional accession number used in billing rows.
   try { const cols=(db.prepare("PRAGMA table_info(items)").all() as any[]).map(c=>c.name); if(!cols.includes('accessionCode')) db.exec('ALTER TABLE items ADD COLUMN accessionCode TEXT'); } catch(e) { console.warn('[DB] items.accessionCode migration skipped:',e); }
 
@@ -1217,7 +1231,7 @@ export function initializeDatabase() {
     if (!itemCols.includes('packing')) db.exec('ALTER TABLE items ADD COLUMN packing TEXT');
     const diCols = (db.prepare("PRAGMA table_info(document_items)").all() as any[]).map(c=>c.name);
     const additions: Record<string,string> = {
-      batchId:'TEXT', batchNumber:'TEXT', expiryDate:'TEXT', mfgDate:'TEXT', packing:'TEXT',
+      batchId:'TEXT', batchNumber:'TEXT', batchBarcode:'TEXT', expiryDate:'TEXT', mfgDate:'TEXT', packing:'TEXT',
       freeQuantity:'REAL DEFAULT 0', mrp:'REAL DEFAULT 0', sellingRate:'REAL DEFAULT 0', markup:'REAL DEFAULT 0', schemeBuyQty:'REAL DEFAULT 0', schemeFreeQty:'REAL DEFAULT 0'
     };
     for (const [col,type] of Object.entries(additions)) if (!diCols.includes(col)) db.exec(`ALTER TABLE document_items ADD COLUMN ${col} ${type}`);
@@ -1226,6 +1240,7 @@ export function initializeDatabase() {
   // Batch commercial terms: manufacturing rate and buy-X-get-Y scheme are batch-scoped.
   try {
     const batchCols = new Set((db.prepare("PRAGMA table_info(inventory_batches)").all() as any[]).map(c => c.name));
+    if (!batchCols.has('barcode')) db.exec('ALTER TABLE inventory_batches ADD COLUMN barcode TEXT');
     if (!batchCols.has('manufacturingRate')) db.exec('ALTER TABLE inventory_batches ADD COLUMN manufacturingRate REAL DEFAULT 0');
     if (!batchCols.has('schemeBuyQty')) db.exec('ALTER TABLE inventory_batches ADD COLUMN schemeBuyQty REAL DEFAULT 0');
     if (!batchCols.has('schemeFreeQty')) db.exec('ALTER TABLE inventory_batches ADD COLUMN schemeFreeQty REAL DEFAULT 0');
@@ -1248,6 +1263,7 @@ export function initializeDatabase() {
     if (!csCols.has('sellingRate')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN sellingRate REAL DEFAULT 0');
     if (!csCols.has('schemeBuyQty')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN schemeBuyQty REAL DEFAULT 0');
     if (!csCols.has('schemeFreeQty')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN schemeFreeQty REAL DEFAULT 0');
+    if (!csCols.has('gstPriceMode')) db.exec("ALTER TABLE counter_sale_items ADD COLUMN gstPriceMode TEXT DEFAULT 'exclusive'");
     if (!csCols.has('expiryMonth')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN expiryMonth INTEGER');
     if (!csCols.has('expiryYear')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN expiryYear INTEGER');
   } catch(e) { console.warn('[DB] counter sale batch expiry migration:', (e as any).message); }
@@ -1286,7 +1302,8 @@ export function initializeDatabase() {
         id TEXT PRIMARY KEY, counterSaleId TEXT NOT NULL, firmId TEXT NOT NULL, itemId TEXT, name TEXT NOT NULL,
         quantity REAL NOT NULL DEFAULT 1, unit TEXT, unitId TEXT, isSecondaryUnit INTEGER DEFAULT 0,
         baseQuantity REAL NOT NULL DEFAULT 0, secondaryQuantity REAL NOT NULL DEFAULT 0, secondaryUnitId TEXT,
-        price REAL NOT NULL DEFAULT 0, taxRate REAL DEFAULT 0, taxAmount REAL DEFAULT 0, amount REAL NOT NULL DEFAULT 0,
+        price REAL NOT NULL DEFAULT 0, taxRate REAL DEFAULT 0,
+      gstPriceMode TEXT DEFAULT 'exclusive', taxAmount REAL DEFAULT 0, amount REAL NOT NULL DEFAULT 0,
         batchId TEXT, batchNumber TEXT, expiryDate TEXT, expiryMonth INTEGER, expiryYear INTEGER, mfgDate TEXT, packing TEXT, mrp REAL DEFAULT 0, freeQuantity REAL DEFAULT 0, sellingRate REAL DEFAULT 0, schemeBuyQty REAL DEFAULT 0, schemeFreeQty REAL DEFAULT 0, godownId TEXT,
         createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
       );
