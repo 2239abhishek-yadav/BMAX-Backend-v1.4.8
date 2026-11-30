@@ -29,6 +29,7 @@ const ensureRoundOffColumn=()=>{
       secondaryQuantity REAL NOT NULL DEFAULT 0, secondaryUnitId TEXT, priceUnitId TEXT, price REAL NOT NULL DEFAULT 0,
       taxRate REAL DEFAULT 0, taxAmount REAL DEFAULT 0, amount REAL NOT NULL DEFAULT 0,
       batchId TEXT, batchNumber TEXT, expiryDate TEXT, expiryMonth INTEGER, expiryYear INTEGER, mfgDate TEXT, packing TEXT, mrp REAL DEFAULT 0,
+      purchaseRate REAL DEFAULT 0, sellingRate REAL DEFAULT 0, rateSource TEXT NOT NULL DEFAULT 'default',
       godownId TEXT,
       createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
       FOREIGN KEY (counterSaleId) REFERENCES counter_sales(id) ON DELETE CASCADE
@@ -43,6 +44,9 @@ const ensureRoundOffColumn=()=>{
   let itemCols=db.prepare('PRAGMA table_info(counter_sale_items)').all() as any[];
   if(!itemCols.some(c=>c.name==='godownId')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN godownId TEXT');
   if(!itemCols.some(c=>c.name==='priceUnitId')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN priceUnitId TEXT');
+  if(!itemCols.some(c=>c.name==='purchaseRate')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN purchaseRate REAL DEFAULT 0');
+  if(!itemCols.some(c=>c.name==='sellingRate')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN sellingRate REAL DEFAULT 0');
+  if(!itemCols.some(c=>c.name==='rateSource')) db.exec("ALTER TABLE counter_sale_items ADD COLUMN rateSource TEXT NOT NULL DEFAULT 'default'");
   // Counter Sale rate/discount editing must work on both fresh and upgraded databases.
   // Older builds omitted these columns even though the PATCH route already used them.
   if(!itemCols.some(c=>c.name==='discountPercentage')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN discountPercentage REAL NOT NULL DEFAULT 0');
@@ -119,8 +123,16 @@ router.get('/', (req:Request,res:Response)=>{
     if(startDate){q+=' AND saleDate>=?';p.push(startDate)} if(endDate){q+=' AND saleDate<=?';p.push(endDate)}
     q+=' ORDER BY saleDate DESC, createdAt DESC';
     const rows=db.prepare(q).all(p) as any[];
-    const itemsStmt=db.prepare('SELECT * FROM counter_sale_items WHERE counterSaleId=? ORDER BY createdAt ASC');
-    const data=rows.map(r=>({...r,items:itemsStmt.all(r.id)}));
+    const itemsStmt=db.prepare(`SELECT csi.*,
+      COALESCE(NULLIF(TRIM(csi.name),''), NULLIF(TRIM(i.name),''), 'Unknown Item') AS displayName,
+      COALESCE(NULLIF(csi.mrp,0), NULLIF(b.mrp,0), i.mrp, 0) AS displayMrp,
+      COALESCE(NULLIF(csi.purchaseRate,0), NULLIF(b.purchaseRate,0), i.purchasePrice, 0) AS displayPurchaseRate,
+      COALESCE(NULLIF(csi.sellingRate,0), NULLIF(b.sellingRate,0), i.salePrice, csi.price, 0) AS displaySellingRate
+      FROM counter_sale_items csi
+      LEFT JOIN items i ON i.id=csi.itemId AND i.firmId=csi.firmId
+      LEFT JOIN inventory_batches b ON b.id=csi.batchId AND b.firmId=csi.firmId AND b.itemId=csi.itemId
+      WHERE csi.counterSaleId=? AND csi.firmId=? ORDER BY csi.createdAt ASC`);
+    const data=rows.map(r=>({...r,items:itemsStmt.all(r.id,firmId)}));
     res.json({success:true,data,total:data.length});
   }catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}
 });
@@ -143,7 +155,8 @@ router.post('/', (req:Request,res:Response)=>{
         if(baseQuantity<=0) throw new Error(`Quantity must be greater than zero for ${item.name}`);
         const priceUnitId=String(line.priceUnitId||item.priceUnitId||item.unitId||'');
         if(!isServiceItem(item) && !isNegativeStockAllowed(firmId) && Number(item.currentStock||0)-baseQuantity < -0.0001) throw new Error(`Insufficient stock for ${item.name}. Available: ${Number(item.currentStock||0)}, Required: ${baseQuantity}`);
-        const price=Number(line.price ?? item.salePrice)||0;
+        const rateSource=['default','mrp','purchase','sale','manual'].includes(String(line.rateSource||'default'))?String(line.rateSource||'default'):'default';
+        const price=Number(line.price ?? (rateSource==='mrp'?(item.mrp||0):rateSource==='purchase'?(item.purchasePrice||0):(item.salePrice||0)))||0;
         const taxRate=Number(line.taxRate ?? item.taxRate)||0;
         if(![0,5,12,18,28].includes(taxRate)) throw new Error('GST rate must be one of 0%, 5%, 12%, 18% or 28%');
         const calc=calculateLine(price,baseQuantity,Number(line.discountPercentage)||0,taxRate,line.discountAmount===undefined?undefined:Number(line.discountAmount),gstPriceMode==='inclusive'?'inclusive':'exclusive');
@@ -161,13 +174,16 @@ router.post('/', (req:Request,res:Response)=>{
         if(!isServiceItem(item) && batch && !isNegativeStockAllowed(firmId) && Number(batch.quantity||0)-stockRequired < -0.0001) throw new Error(`Insufficient batch stock for ${item.name} / ${batch.batchNumber||batchNo||''}. Required: ${stockRequired}`);
         if(!isServiceItem(item) && !isNegativeStockAllowed(firmId) && Number(item.currentStock||0)-stockRequired < -0.0001) throw new Error(`Insufficient stock for ${item.name}. Available: ${Number(item.currentStock||0)}, Required: ${stockRequired}`);
         total+=calc.total;
-        normalized.push({line,item,baseQuantity,priceUnitId,freeQuantity,amount,taxAmount:calc.taxAmount,taxRate:calc.taxRate,gstPriceMode:gstPriceMode==='inclusive'?'inclusive':'exclusive',discountPercentage:calc.discountPercentage,discountAmount:calc.discount,batch,price,godownId:line.godownId||null,schemeBuyQty,schemeFreeQty});
+        const mrp=Number(batch?.mrp||item.mrp||line.mrp||0)||0;
+        const purchaseRate=Number(batch?.purchaseRate||item.purchasePrice||line.purchaseRate||0)||0;
+        const sellingRate=Number(batch?.sellingRate||item.salePrice||line.sellingRate||price||0)||0;
+        normalized.push({line,item,baseQuantity,priceUnitId,freeQuantity,amount,taxAmount:calc.taxAmount,taxRate:calc.taxRate,gstPriceMode:gstPriceMode==='inclusive'?'inclusive':'exclusive',discountPercentage:calc.discountPercentage,discountAmount:calc.discount,batch,price,mrp,purchaseRate,sellingRate,rateSource,godownId:line.godownId||null,schemeBuyQty,schemeFreeQty});
       }
       const rawTotal=+total.toFixed(2); const finalTotal=Number.isFinite(Number(requestedTotal)) ? Number(requestedTotal) : +(rawTotal + Number(roundOff||0)).toFixed(2); const finalRoundOff=+(finalTotal-rawTotal).toFixed(2);
       db.prepare('INSERT INTO counter_sales(id,firmId,counterNo,saleDate,saleTime,customerName,total,roundOff,status,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,firmId,next,saleDate,saleTime,customerName||null,finalTotal,finalRoundOff,'open',now,now);
       for(const x of normalized){
-        const {line,item,baseQuantity,priceUnitId,freeQuantity,amount,taxAmount,taxRate,gstPriceMode:lineGstPriceMode,discountPercentage,discountAmount,batch,price,godownId,schemeBuyQty,schemeFreeQty}=x;
-        db.prepare(`INSERT INTO counter_sale_items(id,counterSaleId,firmId,itemId,name,quantity,unit,unitId,isSecondaryUnit,baseQuantity,secondaryQuantity,secondaryUnitId,priceUnitId,price,discountPercentage,discountAmount,taxRate,gstPriceMode,taxAmount,amount,batchId,batchNumber,expiryDate,expiryMonth,expiryYear,mfgDate,packing,mrp,freeQuantity,sellingRate,schemeBuyQty,schemeFreeQty,godownId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(uuidv4(),id,firmId,item.id,item.name,Number(line.quantity)||0,line.unit||item.unitName||'',item.unitId||null,isServiceItem(item)?0:(line.isSecondaryUnit?1:0),baseQuantity,isServiceItem(item)?0:Number(line.secondaryQuantity)||0,isServiceItem(item)?null:(line.secondaryUnitId||null),isServiceItem(item)?(item.unitId||null):(priceUnitId||null),price,discountPercentage,discountAmount,taxRate,lineGstPriceMode,taxAmount,amount,isServiceItem(item)?null:(batch?.id||line.batchId||null),isServiceItem(item)?null:(batch?.batchNumber||line.batchNumber||null),null,isServiceItem(item)?null:normalizeExpiryMonth(batch?.expiryMonth ?? line.expiryMonth ?? parseExpiryInput(line.expiryDate).month ?? expiryFromLegacyDate(line.expiryDate).month),isServiceItem(item)?null:normalizeExpiryYear(batch?.expiryYear ?? line.expiryYear ?? parseExpiryInput(line.expiryDate).year ?? expiryFromLegacyDate(line.expiryDate).year),isServiceItem(item)?null:(batch?.mfgDate||line.mfgDate||null),isServiceItem(item)?null:(batch?.packing||line.packing||item.packing||null),Number(line.mrp)||Number(batch?.mrp)||Number(item.salePrice)||0,freeQuantity,Number(batch?.sellingRate||price||0),schemeBuyQty,schemeFreeQty,godownId,now,now);
+        const {line,item,baseQuantity,priceUnitId,freeQuantity,amount,taxAmount,taxRate,gstPriceMode:lineGstPriceMode,discountPercentage,discountAmount,batch,price,mrp,purchaseRate,sellingRate,rateSource,godownId,schemeBuyQty,schemeFreeQty}=x;
+        db.prepare(`INSERT INTO counter_sale_items(id,counterSaleId,firmId,itemId,name,quantity,unit,unitId,isSecondaryUnit,baseQuantity,secondaryQuantity,secondaryUnitId,priceUnitId,price,discountPercentage,discountAmount,taxRate,gstPriceMode,taxAmount,amount,batchId,batchNumber,expiryDate,expiryMonth,expiryYear,mfgDate,packing,mrp,purchaseRate,sellingRate,rateSource,freeQuantity,schemeBuyQty,schemeFreeQty,godownId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(uuidv4(),id,firmId,item.id,item.name,Number(line.quantity)||0,line.unit||item.unitName||'',item.unitId||null,isServiceItem(item)?0:(line.isSecondaryUnit?1:0),baseQuantity,isServiceItem(item)?0:Number(line.secondaryQuantity)||0,isServiceItem(item)?null:(line.secondaryUnitId||null),isServiceItem(item)?(item.unitId||null):(priceUnitId||null),price,discountPercentage,discountAmount,taxRate,lineGstPriceMode,taxAmount,amount,isServiceItem(item)?null:(batch?.id||line.batchId||null),isServiceItem(item)?null:(batch?.batchNumber||line.batchNumber||null),null,isServiceItem(item)?null:normalizeExpiryMonth(batch?.expiryMonth ?? line.expiryMonth ?? parseExpiryInput(line.expiryDate).month ?? expiryFromLegacyDate(line.expiryDate).month),isServiceItem(item)?null:normalizeExpiryYear(batch?.expiryYear ?? line.expiryYear ?? parseExpiryInput(line.expiryDate).year ?? expiryFromLegacyDate(line.expiryDate).year),isServiceItem(item)?null:(batch?.mfgDate||line.mfgDate||null),isServiceItem(item)?null:(batch?.packing||line.packing||item.packing||null),mrp,purchaseRate,sellingRate,rateSource,freeQuantity,schemeBuyQty,schemeFreeQty,godownId,now,now);
       }
     });
     run();
@@ -183,7 +199,15 @@ router.get('/:id', (req:Request,res:Response)=>{
     if(!firmId||!id) return res.status(400).json({error:'firmId and counter sale id are required'});
     const row:any=db.prepare('SELECT * FROM counter_sales WHERE id=? AND firmId=?').get(id,firmId);
     if(!row) return res.status(404).json({error:'Counter sale not found'});
-    const items:any[]=db.prepare('SELECT * FROM counter_sale_items WHERE counterSaleId=? AND firmId=? ORDER BY createdAt').all(id,firmId);
+    const items:any[]=db.prepare(`SELECT csi.*,
+      COALESCE(NULLIF(TRIM(csi.name),''), NULLIF(TRIM(i.name),''), 'Unknown Item') AS displayName,
+      COALESCE(NULLIF(csi.mrp,0), NULLIF(b.mrp,0), i.mrp, 0) AS displayMrp,
+      COALESCE(NULLIF(csi.purchaseRate,0), NULLIF(b.purchaseRate,0), i.purchasePrice, 0) AS displayPurchaseRate,
+      COALESCE(NULLIF(csi.sellingRate,0), NULLIF(b.sellingRate,0), i.salePrice, csi.price, 0) AS displaySellingRate
+      FROM counter_sale_items csi
+      LEFT JOIN items i ON i.id=csi.itemId AND i.firmId=csi.firmId
+      LEFT JOIN inventory_batches b ON b.id=csi.batchId AND b.firmId=csi.firmId AND b.itemId=csi.itemId
+      WHERE csi.counterSaleId=? AND csi.firmId=? ORDER BY csi.createdAt`).all(id,firmId);
     res.json({success:true,data:{...row,items}});
   }catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
 });
@@ -235,67 +259,113 @@ router.patch('/:id', (req:Request,res:Response)=>{
   try {
     const {firmId}=req.query as any;
     const id=String(req.params.id||'');
-    const {quantity,secondaryQuantity,discountPercentage,discountAmount,price,batchId,batchNumber,gstPriceMode}=req.body||{};
+    const {itemId,quantity,secondaryQuantity,discountPercentage,discountAmount,price,batchId,batchNumber,gstPriceMode,rateSource}=req.body||{};
     if(!firmId || !id) return res.status(400).json({error:'firmId and counter sale id are required'});
     const result=db.transaction(()=>{
       const row=db.prepare("SELECT * FROM counter_sales WHERE id=? AND firmId=? AND status='open'").get(id,firmId) as any;
       if(!row) throw new Error('Open counter sale not found');
       const line=db.prepare('SELECT * FROM counter_sale_items WHERE counterSaleId=? AND firmId=? ORDER BY createdAt LIMIT 1').get(id,firmId) as any;
       if(!line) throw new Error('Counter sale has no item');
-      const item=db.prepare('SELECT * FROM items WHERE id=? AND firmId=? AND isActive=1').get(line.itemId,firmId) as any;
-      if(!item) throw new Error('Item not found or inactive');
+      const oldItem=db.prepare('SELECT * FROM items WHERE id=? AND firmId=?').get(line.itemId,firmId) as any;
+      if(!oldItem) throw new Error('Existing item was not found for this firm');
+      const nextItemId=itemId===undefined?String(line.itemId||''):String(itemId||'');
+      if(!nextItemId) throw new Error('Please select an item');
+      const itemChanged=nextItemId!==String(line.itemId||'');
+      const item=itemChanged?db.prepare('SELECT * FROM items WHERE id=? AND firmId=? AND isActive=1').get(nextItemId,firmId) as any:oldItem;
+      if(!item) throw new Error('Selected item was not found or is inactive in this firm');
       const nextQty=quantity===undefined?Number(line.quantity||0):Number(quantity);
       if(!Number.isFinite(nextQty)||nextQty<=0) throw new Error('Quantity must be greater than zero');
-      const nextPrice=price===undefined?Number(line.price||0):Number(price);
-      const nextDiscount=discountPercentage===undefined?Number(line.discountPercentage||0):Number(discountPercentage);
+      const nextRateSource=rateSource===undefined?(itemChanged?'default':String(line.rateSource||'default')):(['default','mrp','purchase','sale','manual'].includes(String(rateSource))?String(rateSource):'default');
+      const nextPrice=price===undefined?(itemChanged?Number(item.salePrice||0):Number(line.price||0)):Number(price);
+      const nextDiscount=discountPercentage===undefined?(itemChanged?0:Number(line.discountPercentage||0)):Number(discountPercentage);
       if(!Number.isFinite(nextPrice)||nextPrice<0) throw new Error('Rate must be zero or greater');
       if(!Number.isFinite(nextDiscount)||nextDiscount<0||nextDiscount>100) throw new Error('Discount must be between 0% and 100%');
       const serviceItem=isServiceItem(item);
+      const oldServiceItem=isServiceItem(oldItem);
       const oldBase=Number(line.baseQuantity||line.quantity||0);
-      const nextSecondary=serviceItem?0:(secondaryQuantity===undefined?Number(line.secondaryQuantity||0):Number(secondaryQuantity));
+      const nextSecondary=serviceItem?0:(itemChanged?0:(secondaryQuantity===undefined?Number(line.secondaryQuantity||0):Number(secondaryQuantity)));
       if(!Number.isFinite(nextSecondary)||nextSecondary<0) throw new Error('Unit 2 quantity must be zero or greater');
-      const baseQuantity=resolveBaseQty(firmId,item,{quantity:nextQty,secondaryQuantity:nextSecondary,isSecondaryUnit:line.isSecondaryUnit});
+      const baseQuantity=resolveBaseQty(firmId,item,{quantity:nextQty,secondaryQuantity:nextSecondary,isSecondaryUnit:itemChanged?false:line.isSecondaryUnit});
       const delta=baseQuantity-oldBase;
-      const nextBatchId=serviceItem?'':(batchId===undefined?String(line.batchId||''):String(batchId||''));
-      const activeBatchCount=serviceItem?0:Number((db.prepare('SELECT COUNT(*) n FROM inventory_batches WHERE firmId=? AND itemId=? AND quantity>0').get(firmId,line.itemId) as any)?.n||0);
+      const nextBatchId=serviceItem?'':(batchId===undefined?(itemChanged?'':String(line.batchId||'')):String(batchId||''));
+      const activeBatchCount=serviceItem?0:Number((db.prepare('SELECT COUNT(*) n FROM inventory_batches WHERE firmId=? AND itemId=? AND quantity>0').get(firmId,item.id) as any)?.n||0);
       let nextBatch:any=null;
       if(nextBatchId){
-        nextBatch=db.prepare('SELECT * FROM inventory_batches WHERE id=? AND firmId=? AND itemId=?').get(nextBatchId,firmId,line.itemId) as any;
+        nextBatch=db.prepare('SELECT * FROM inventory_batches WHERE id=? AND firmId=? AND itemId=?').get(nextBatchId,firmId,item.id) as any;
         if(!nextBatch) throw new Error('Selected batch does not belong to this item or is no longer available');
       } else if(activeBatchCount>0) {
         throw new Error(`Please select an available batch for ${item.name}`);
       }
       const oldBatchId=String(line.batchId||'');
-      if(!serviceItem && Number(row.stockReserved||0)===1 && nextBatchId!==oldBatchId && nextBatch && !isNegativeStockAllowed(firmId) && Number(nextBatch.quantity||0)<baseQuantity-0.0001){
+      const stockReserved=Number(row.stockReserved||0)===1;
+      const allowNegative=isNegativeStockAllowed(firmId);
+      if(itemChanged && !stockReserved && !serviceItem && !allowNegative && Number(item.currentStock||0)-baseQuantity < -0.0001){
+        throw new Error(`Insufficient stock for ${item.name}. Available: ${Number(item.currentStock||0)}, Required: ${baseQuantity}`);
+      }
+      if(itemChanged && !stockReserved && nextBatch && !allowNegative && Number(nextBatch.quantity||0)-baseQuantity < -0.0001){
+        throw new Error(`Insufficient batch stock for ${item.name}. Available: ${Number(nextBatch.quantity||0)}, Required: ${baseQuantity}`);
+      }
+      const needsStockContext=stockReserved && (!oldServiceItem || !serviceItem);
+      const oldGodownId=String(line.godownId||(needsStockContext?resolveDefaultGodown(firmId).id:''));
+      const nextGodownId=oldGodownId||null;
+      if(!serviceItem && stockReserved && nextBatchId && (itemChanged || nextBatchId!==oldBatchId) && !allowNegative && Number(nextBatch.quantity||0)<baseQuantity-0.0001){
         throw new Error(`Insufficient stock in selected batch ${nextBatch.batchNumber||''}. Available: ${Number(nextBatch.quantity||0)}, Required: ${baseQuantity}`);
       }
-      if(!serviceItem && Number(row.stockReserved||0)===1 && delta>0 && !isNegativeStockAllowed(firmId) && Number(item.currentStock||0)-delta < -0.0001) throw new Error(`Insufficient stock for ${item.name}. Available: ${Number(item.currentStock||0)}, Required: ${delta}`);
-      if(!serviceItem && Number(row.stockReserved||0)===1 && delta!==0){
+      if(stockReserved && itemChanged){
+        // Item replacement is a stock transfer, not a text-only edit: restore the
+        // old reserved item/batch/godown and reserve the newly selected item/batch
+        // inside this same SQLite transaction.
         const nowStock=new Date().toISOString();
-        db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=? AND firmId=?').run(delta,nowStock,item.id,firmId);
-        if(oldBatchId && nextBatchId===oldBatchId){
-          const b=db.prepare('SELECT quantity FROM inventory_batches WHERE id=? AND firmId=?').get(oldBatchId,firmId) as any;
-          if(!b) throw new Error('Selected batch not found');
-          if(delta>0 && !isNegativeStockAllowed(firmId) && Number(b.quantity||0)-delta < -0.0001) throw new Error(`Insufficient batch stock for ${item.name}`);
-          db.prepare('UPDATE inventory_batches SET quantity=quantity-?,updatedAt=? WHERE id=? AND firmId=?').run(delta,nowStock,oldBatchId,firmId);
+        if(!oldServiceItem && oldBase>0){
+          db.prepare('UPDATE items SET currentStock=currentStock+?,updatedAt=? WHERE id=? AND firmId=?').run(oldBase,nowStock,oldItem.id,firmId);
+          if(oldBatchId) db.prepare('UPDATE inventory_batches SET quantity=quantity+?,updatedAt=? WHERE id=? AND firmId=?').run(oldBase,nowStock,oldBatchId,firmId);
+          applyStoreStockForCounter(firmId,oldItem.id,oldGodownId,oldBase,line.name||oldItem.name,true,nowStock);
         }
-        const godownId=line.godownId||resolveDefaultGodown(firmId).id;
-        applyStoreStockForCounter(firmId,item.id,String(godownId),-delta,item.name,isNegativeStockAllowed(firmId),nowStock);
-      }
-      if(!serviceItem && Number(row.stockReserved||0)===1 && nextBatchId!==oldBatchId){
-        const nowBatch=new Date().toISOString();
-        if(oldBatchId) db.prepare('UPDATE inventory_batches SET quantity=quantity+?,updatedAt=? WHERE id=? AND firmId=?').run(oldBase,nowBatch,oldBatchId,firmId);
-        if(nextBatchId){
-          if(!isNegativeStockAllowed(firmId) && Number(nextBatch.quantity||0)-baseQuantity < -0.0001) throw new Error(`Insufficient batch stock for ${item.name}`);
-          db.prepare('UPDATE inventory_batches SET quantity=quantity-?,updatedAt=? WHERE id=? AND firmId=?').run(baseQuantity,nowBatch,nextBatchId,firmId);
+        if(!serviceItem && baseQuantity>0){
+          if(!allowNegative && Number(item.currentStock||0)-baseQuantity < -0.0001) throw new Error(`Insufficient stock for ${item.name}. Available: ${Number(item.currentStock||0)}, Required: ${baseQuantity}`);
+          if(nextBatchId && !allowNegative && Number(nextBatch.quantity||0)-baseQuantity < -0.0001) throw new Error(`Insufficient batch stock for ${item.name}. Available: ${Number(nextBatch.quantity||0)}, Required: ${baseQuantity}`);
+          db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=? AND firmId=?').run(baseQuantity,nowStock,item.id,firmId);
+          if(nextBatchId) db.prepare('UPDATE inventory_batches SET quantity=quantity-?,updatedAt=? WHERE id=? AND firmId=?').run(baseQuantity,nowStock,nextBatchId,firmId);
+          applyStoreStockForCounter(firmId,item.id,String(nextGodownId||resolveDefaultGodown(firmId).id),-baseQuantity,item.name,allowNegative,nowStock);
+        }
+      } else if(!serviceItem && stockReserved){
+        if(delta>0 && !allowNegative && Number(item.currentStock||0)-delta < -0.0001) throw new Error(`Insufficient stock for ${item.name}. Available: ${Number(item.currentStock||0)}, Required: ${delta}`);
+        if(delta!==0){
+          const nowStock=new Date().toISOString();
+          db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=? AND firmId=?').run(delta,nowStock,item.id,firmId);
+          if(oldBatchId && nextBatchId===oldBatchId){
+            const b=db.prepare('SELECT quantity FROM inventory_batches WHERE id=? AND firmId=?').get(oldBatchId,firmId) as any;
+            if(!b) throw new Error('Selected batch not found');
+            if(delta>0 && !allowNegative && Number(b.quantity||0)-delta < -0.0001) throw new Error(`Insufficient batch stock for ${item.name}`);
+            db.prepare('UPDATE inventory_batches SET quantity=quantity-?,updatedAt=? WHERE id=? AND firmId=?').run(delta,nowStock,oldBatchId,firmId);
+          }
+          applyStoreStockForCounter(firmId,item.id,String(nextGodownId||resolveDefaultGodown(firmId).id),-delta,item.name,allowNegative,nowStock);
+        }
+        if(nextBatchId!==oldBatchId){
+          const nowBatch=new Date().toISOString();
+          if(oldBatchId) db.prepare('UPDATE inventory_batches SET quantity=quantity+?,updatedAt=? WHERE id=? AND firmId=?').run(oldBase,nowBatch,oldBatchId,firmId);
+          if(nextBatchId){
+            if(!allowNegative && Number(nextBatch.quantity||0)-baseQuantity < -0.0001) throw new Error(`Insufficient batch stock for ${item.name}`);
+            db.prepare('UPDATE inventory_batches SET quantity=quantity-?,updatedAt=? WHERE id=? AND firmId=?').run(baseQuantity,nowBatch,nextBatchId,firmId);
+          }
         }
       }
       const nextGstPriceMode=(gstPriceMode===undefined?(line.gstPriceMode==='inclusive'?'inclusive':'exclusive'):(gstPriceMode==='inclusive'?'inclusive':'exclusive'));
-      const calc=calculateLine(nextPrice,baseQuantity,nextDiscount,Number(line.taxRate||item.taxRate||0),discountAmount===undefined?undefined:Number(discountAmount),nextGstPriceMode);
+      const nextTaxRate=itemChanged?Number(item.taxRate||0):Number(line.taxRate??item.taxRate??0);
+      const discountAmountOverride=discountAmount===undefined?undefined:Number(discountAmount);
+      const calc=calculateLine(nextPrice,baseQuantity,nextDiscount,nextTaxRate,discountAmountOverride,nextGstPriceMode);
       const now=new Date().toISOString();
-      db.prepare('UPDATE counter_sale_items SET quantity=?,baseQuantity=?,price=?,discountPercentage=?,discountAmount=?,taxRate=?,gstPriceMode=?,secondaryQuantity=?,taxAmount=?,amount=?,batchId=?,batchNumber=?,updatedAt=? WHERE id=? AND firmId=?').run(nextQty,baseQuantity,nextPrice,calc.discountPercentage,calc.discount,calc.taxRate,gstPriceMode==='inclusive'?'inclusive':'exclusive',nextSecondary,calc.taxAmount,calc.amount,nextBatchId||null,nextBatch?.batchNumber||((nextBatchId===oldBatchId)?line.batchNumber:null),now,line.id,firmId);
+      const nextUnitId=item.unitId||null;
+      const nextSecondaryUnitId=serviceItem?null:(item.secondaryUnitId||null);
+      const nextUnit=item.unitShortName||item.unitName||line.unit||'';
+      const nextPriceUnitId=serviceItem?nextUnitId:(item.priceUnitId||item.unitId||null);
+      const nextBatchNumber=nextBatch?.batchNumber||((!itemChanged && nextBatchId===oldBatchId)?line.batchNumber:null);
+      const nextMrp=Number(nextBatch?.mrp||item.mrp||(!itemChanged?line.mrp:0)||0)||0;
+      const nextPurchaseRate=Number(nextBatch?.purchaseRate||item.purchasePrice||(!itemChanged?line.purchaseRate:0)||0)||0;
+      const nextSellingRate=Number(nextBatch?.sellingRate||item.salePrice||(!itemChanged?line.sellingRate:0)||nextPrice||0)||0;
+      db.prepare('UPDATE counter_sale_items SET itemId=?,name=?,quantity=?,unit=?,unitId=?,isSecondaryUnit=?,baseQuantity=?,secondaryQuantity=?,secondaryUnitId=?,priceUnitId=?,price=?,discountPercentage=?,discountAmount=?,taxRate=?,gstPriceMode=?,taxAmount=?,amount=?,batchId=?,batchNumber=?,mrp=?,purchaseRate=?,sellingRate=?,rateSource=?,godownId=?,updatedAt=? WHERE id=? AND firmId=?').run(item.id,item.name,nextQty,nextUnit,nextUnitId,0,baseQuantity,nextSecondary,nextSecondaryUnitId,nextPriceUnitId,nextPrice,calc.discountPercentage,calc.discount,nextTaxRate,nextGstPriceMode,calc.taxAmount,calc.amount,nextBatchId||null,nextBatchNumber||null,nextMrp,nextPurchaseRate,nextSellingRate,nextRateSource,nextGodownId,now,line.id,firmId);
       db.prepare('UPDATE counter_sales SET total=?,roundOff=0,updatedAt=? WHERE id=? AND firmId=?').run(calc.total,now,id,firmId);
-      return {id,quantity:nextQty,baseQuantity,secondaryQuantity:nextSecondary,price:nextPrice,discountPercentage:calc.discountPercentage,discountAmount:calc.discount,taxRate:calc.taxRate,taxAmount:calc.taxAmount,amount:calc.amount,gstPriceMode:nextGstPriceMode,batchId:nextBatchId||null,batchNumber:nextBatch?.batchNumber||null,total:calc.total};
+      return {id,itemId:item.id,name:item.name,displayName:item.name,unit:nextUnit,unitId:nextUnitId,secondaryUnitId:nextSecondaryUnitId,priceUnitId:nextPriceUnitId,quantity:nextQty,baseQuantity,secondaryQuantity:nextSecondary,price:nextPrice,discountPercentage:calc.discountPercentage,discountAmount:calc.discount,mrp:nextMrp,purchaseRate:nextPurchaseRate,sellingRate:nextSellingRate,rateSource:nextRateSource,taxRate:calc.taxRate,taxAmount:calc.taxAmount,amount:calc.amount,gstPriceMode:nextGstPriceMode,batchId:nextBatchId||null,batchNumber:nextBatchNumber||null,total:calc.total};
     });
     res.json({success:true,data:result});
   } catch(e:any) { res.status(400).json({error:e.message}); }

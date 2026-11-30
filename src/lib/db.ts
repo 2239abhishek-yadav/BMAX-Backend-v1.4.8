@@ -438,8 +438,10 @@ export function initializeDatabase() {
       mfgDate TEXT,
       packing TEXT,
       mrp REAL DEFAULT 0,
+      purchaseRate REAL DEFAULT 0,
       freeQuantity REAL DEFAULT 0,
       sellingRate REAL DEFAULT 0,
+      rateSource TEXT NOT NULL DEFAULT 'default',
       schemeBuyQty REAL DEFAULT 0,
       schemeFreeQty REAL DEFAULT 0,
       godownId TEXT,
@@ -1261,6 +1263,8 @@ export function initializeDatabase() {
     const csCols = new Set((db.prepare("PRAGMA table_info(counter_sale_items)").all() as any[]).map(c => c.name));
     if (!csCols.has('freeQuantity')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN freeQuantity REAL DEFAULT 0');
     if (!csCols.has('sellingRate')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN sellingRate REAL DEFAULT 0');
+    if (!csCols.has('purchaseRate')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN purchaseRate REAL DEFAULT 0');
+    if (!csCols.has('rateSource')) db.exec("ALTER TABLE counter_sale_items ADD COLUMN rateSource TEXT NOT NULL DEFAULT 'default'");
     if (!csCols.has('schemeBuyQty')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN schemeBuyQty REAL DEFAULT 0');
     if (!csCols.has('schemeFreeQty')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN schemeFreeQty REAL DEFAULT 0');
     if (!csCols.has('gstPriceMode')) db.exec("ALTER TABLE counter_sale_items ADD COLUMN gstPriceMode TEXT DEFAULT 'exclusive'");

@@ -395,7 +395,7 @@ router.put('/:firmId/modules/:moduleKey', (req: Request, res: Response) => {
     const now = new Date().toISOString();
     const { firmId, moduleKey } = req.params;
     const { multiSeriesEnabled, unitsEnabled, itemDiscountEnabled, billDiscountEnabled,
-      packingEnabled, batchEnabled, expiryEnabled, mfgDateEnabled, freeQuantityEnabled, mrpEnabled, sellingRateEnabled, purchaseRateEnabled, discountPercentageEnabled, discountAmountEnabled, unit1Enabled, unit2Enabled, hsnEnabled, serialNumberEnabled, itemNameEnabled, barcodeEnabled, netAmountEnabled, netRateEnabled, gstPercentageEnabled, printBarcodeAfterPurchase, allowDuplicateItemCode, allowDuplicateItems, allowDuplicateBarcode, allowNegativeStock, gstPriceMode, barcodeBillingEnabled, lastFiveTransactionsEnabled, notesDescriptionEnabled, transactionSidebarCollapsed, priceUnitBasisEnabled, priceUnitBasis } = req.body;
+      packingEnabled, batchEnabled, expiryEnabled, mfgDateEnabled, freeQuantityEnabled, mrpEnabled, sellingRateEnabled, purchaseRateEnabled, discountPercentageEnabled, discountAmountEnabled, unit1Enabled, unit2Enabled, hsnEnabled, serialNumberEnabled, itemNameEnabled, barcodeEnabled, netAmountEnabled, netRateEnabled, gstPercentageEnabled, printBarcodeAfterPurchase, allowDuplicateItemCode, allowDuplicateItems, allowDuplicateBarcode, allowNegativeStock, gstPriceMode, counterBillingRateMode, barcodeBillingEnabled, lastFiveTransactionsEnabled, notesDescriptionEnabled, transactionSidebarCollapsed, priceUnitBasisEnabled, priceUnitBasis } = req.body;
 
     // Retire legacy quantity/purchase-unit selector settings. The canonical model is Unit 1 + Unit 2.
     db.prepare("DELETE FROM firm_settings WHERE firmId = ? AND settingType = ? AND settingKey IN ('quantity1Enabled','quantity2Enabled','purchaseUnitMode','purchaseRateUnit')").run(firmId, moduleKey);
@@ -444,6 +444,10 @@ router.put('/:firmId/modules/:moduleKey', (req: Request, res: Response) => {
     if (gstPriceMode !== undefined && documentModuleKeys.has(moduleKey)) {
       if (!['exclusive','inclusive'].includes(String(gstPriceMode))) return res.status(400).json({error:'gstPriceMode must be exclusive or inclusive'});
       upsert('gstPriceMode', String(gstPriceMode));
+    }
+    if (counterBillingRateMode !== undefined && moduleKey === 'counter_sale') {
+      if (!['sale','mrp','purchase'].includes(String(counterBillingRateMode))) return res.status(400).json({error:'counterBillingRateMode must be sale, mrp or purchase'});
+      upsert('counterBillingRateMode', String(counterBillingRateMode));
     }
     for (const [key,value] of Object.entries({packingEnabled,batchEnabled,expiryEnabled,mfgDateEnabled,freeQuantityEnabled,mrpEnabled,sellingRateEnabled,allowNegativeStock})) {
       if (value !== undefined) {
