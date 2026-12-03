@@ -789,10 +789,14 @@ router.post('/', (req: Request, res: Response) => {
           price: item.price || 0, discount: item.discount || 0, discountType: item.discountType || 'amount',
           discountPercentage: item.discountPercentage || 0, discountAmount: item.discountAmount || 0,
           taxRate: item.taxRate || 0, taxAmount: item.taxAmount || 0, amount: item.amount || 0,
-          batchId: String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE' ? null : (item.batchId || null), batchNumber: String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE' ? null : (item.batchNumber || null), batchBarcode: String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE' ? null : (item.batchBarcode || null),
-          expiryDate: item.expiryDate || null,
-          expiryMonth: lineExpiry(item).month, expiryYear: lineExpiry(item).year,
-          mfgDate: item.mfgDate || null, packing: item.packing || null, freeQuantity: item.freeQuantity || 0,
+          batchId: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? (item.batchId || null) : null,
+          batchNumber: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? (item.batchNumber || null) : null,
+          batchBarcode: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? (item.batchBarcode || null) : null,
+          expiryDate: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? (item.expiryDate || null) : null,
+          expiryMonth: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? lineExpiry(item).month : null,
+          expiryYear: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? lineExpiry(item).year : null,
+          mfgDate: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? (item.mfgDate || null) : null,
+          packing: item.packing || null, freeQuantity: item.freeQuantity || 0,
           mrp: item.mrp || 0, sellingRate: item.sellingRate || 0, markup: item.markup || 0,
           createdAt: now, updatedAt: now
         };
@@ -1413,7 +1417,13 @@ router.put('/:id' , (req: Request, res: Response) => {
         id:uuidv4(),documentId:req.params.id,firmId:doc.firmId,itemId:item.itemId,godownId:item.godownId || updateGodownId || null,name:item.name,description:item.description,hsnCode:item.hsnCode,
         quantity:item.quantity||0,unit:item.unit,unitId:resolvedUnitId,isSecondaryUnit:isSecondaryUnit,baseQuantity,secondaryQuantity:isServiceItem(doc.firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(doc.firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,
         price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,
-        batchId:String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE'?null:(item.batchId||null),batchNumber:String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE'?null:(item.batchNumber||null),batchBarcode:isServiceItem(doc.firmId,item.itemId)?null:(item.batchBarcode||null),expiryDate:null,expiryMonth:isServiceItem(doc.firmId,item.itemId)?null:lineExpiry(item).month,expiryYear:isServiceItem(doc.firmId,item.itemId)?null:lineExpiry(item).year,mfgDate:isServiceItem(doc.firmId,item.itemId)?null:(item.mfgDate||null),packing:isServiceItem(doc.firmId,item.itemId)?null:(item.packing||null),freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now
+        batchId:batchDetailsAllowedForUpdate && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE'?(item.batchId||null):null,
+        batchNumber:batchDetailsAllowedForUpdate && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE'?(item.batchNumber||null):null,
+        batchBarcode:batchDetailsAllowedForUpdate && !isServiceItem(doc.firmId,item.itemId)?(item.batchBarcode||null):null,
+        expiryDate:null,expiryMonth:batchDetailsAllowedForUpdate && !isServiceItem(doc.firmId,item.itemId)?lineExpiry(item).month:null,
+        expiryYear:batchDetailsAllowedForUpdate && !isServiceItem(doc.firmId,item.itemId)?lineExpiry(item).year:null,
+        mfgDate:batchDetailsAllowedForUpdate && !isServiceItem(doc.firmId,item.itemId)?(item.mfgDate||null):null,
+        packing:isServiceItem(doc.firmId,item.itemId)?null:(item.packing||null),freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now
       };
       const itemBindings:any = {}; for (const k of updateItemColumns) itemBindings[k] = updateItemValues[k];
       insertItem.run(itemBindings);
