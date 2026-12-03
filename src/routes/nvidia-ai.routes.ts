@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { randomUUID } from 'node:crypto';
 
 const router = Router();
 const EMAIL_RE = /^\S+@\S+\.\S+$/;
@@ -46,30 +47,40 @@ async function verifyAccountFirm(ctx: AccountContext): Promise<void> {
   if (!ownsFirm) { const error: any = new Error('This firm is not registered under the signed-in B-MAX account.'); error.status = 403; throw error; }
 }
 
-function safeError(err: any, res: Response) {
+function safeError(err: any, res: Response, phase: string) {
   const status = Number(err?.status);
-  const code = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502;
+  const timedOut = err?.name === 'AbortError' || err?.name === 'TimeoutError' || /timed out|timeout/i.test(String(err?.message || ''));
+  const code = timedOut ? 504 : Number.isInteger(status) && status >= 400 && status < 600 ? status : 502;
+  const requestId = randomUUID();
+  const diagnostic = String(err?.diagnostic || err?.message || 'Unknown AI processing error')
+    .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
+    .replace(/(?:api[_-]?key|token|secret)\s*[:=]\s*[^\s,;]+/gi, (match: string) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`)
+    .slice(0, 700);
+  // Detailed server-side diagnostics only. Never log request headers, API keys or document contents.
+  console.error('[AI Gateway]', JSON.stringify({ requestId, phase, status: code, upstreamStatus: err?.upstreamStatus || null, errorCode: err?.code || null, diagnostic }));
   const message = code === 401 || code === 403 || code === 400 || code === 413 || code === 415 || code === 422
-    ? String(err?.message || 'The request could not be processed.')
-    : code === 503 ? String(err?.message || 'NVIDIA AI service is not configured.')
-    : code === 429 ? 'NVIDIA AI is busy right now. Please wait and retry.'
-    : 'NVIDIA AI could not process this request. Please retry.';
-  return res.status(code).json({ success: false, error: message, code: code === 401 ? 'ACCOUNT_SESSION_INVALID' : code === 403 ? 'FIRM_ACCESS_DENIED' : code === 503 ? 'AI_SERVICE_UNAVAILABLE' : code === 429 ? 'AI_RATE_LIMIT' : code === 413 ? 'DOCUMENT_TOO_LARGE' : code === 415 ? 'UNSUPPORTED_DOCUMENT' : 'AI_PROCESSING_FAILED' });
+    ? String(err?.publicMessage || err?.message || 'The request could not be processed.')
+    : code === 503 ? String(err?.publicMessage || 'AI service is not configured. Check the server configuration.')
+    : code === 429 ? 'AI service is busy right now. Please wait and retry.'
+    : code === 504 ? 'AI service timed out. Please retry with a smaller document.'
+    : 'AI service could not process this request. Please retry.';
+  const errorCode = String(err?.publicCode || (code === 401 ? 'ACCOUNT_SESSION_INVALID' : code === 403 ? 'FIRM_ACCESS_DENIED' : code === 503 ? 'AI_SERVICE_UNAVAILABLE' : code === 429 ? 'AI_RATE_LIMIT' : code === 413 ? 'DOCUMENT_TOO_LARGE' : code === 415 ? 'UNSUPPORTED_DOCUMENT' : code === 504 ? 'AI_REQUEST_TIMEOUT' : 'AI_PROCESSING_FAILED'));
+  return res.status(code).json({ success: false, error: message, code: errorCode, requestId });
 }
 
 function nvidiaKey(): string {
   const key = String(process.env.NVIDIA_API_KEY || '').trim();
-  if (!key) { const error: any = new Error('NVIDIA AI is not configured on the B-MAX server.'); error.status = 503; throw error; }
+  if (!key) { const error: any = new Error('AI service is not configured on the B-MAX server.'); error.status = 503; throw error; }
   return key;
 }
 
 function chatConfig(): { endpoint: string; model: string } {
   const base = new URL(String(process.env.NVIDIA_CHAT_BASE_URL || 'https://integrate.api.nvidia.com/v1').trim());
   if (base.protocol !== 'https:' || base.hostname !== 'integrate.api.nvidia.com' || !['/v1', '/v1/'].includes(base.pathname)) {
-    const error: any = new Error('NVIDIA chat service URL is not configured correctly.'); error.status = 503; throw error;
+    const error: any = new Error('AI chat service URL is not configured correctly.'); error.status = 503; throw error;
   }
   const model = String(process.env.NVIDIA_CHAT_MODEL || '').trim();
-  if (!model) { const error: any = new Error('NVIDIA_CHAT_MODEL is missing from the B-MAX server configuration.'); error.status = 503; throw error; }
+  if (!model) { const error: any = new Error('AI chat model is missing from the B-MAX server configuration.'); error.status = 503; throw error; }
   return { endpoint: `${base.origin}/v1/chat/completions`, model };
 }
 
@@ -90,19 +101,22 @@ async function callNvidiaChat(system: string, user: string, maxTokens = 4096): P
   });
   const payload: any = await upstream.json().catch(() => ({}));
   if (!upstream.ok) {
-    const error: any = new Error(upstream.status === 429 ? 'NVIDIA AI is busy right now. Please wait and retry.' : 'NVIDIA AI request failed. Please retry.');
-    error.status = upstream.status === 429 ? 429 : 502;
+    const upstreamMessage = String(payload?.detail || payload?.message || payload?.error || '').slice(0, 500);
+    const error: any = new Error('AI chat upstream request failed.');
+    error.status = upstream.status === 429 ? 429 : upstream.status >= 500 ? 502 : 503;
+    error.upstreamStatus = upstream.status; error.code = 'CHAT_UPSTREAM_REJECTED'; error.diagnostic = upstreamMessage || `HTTP ${upstream.status}`;
+    error.publicMessage = upstream.status === 429 ? 'AI service is busy right now. Please wait and retry.' : 'AI chat configuration or request was rejected. Check Render logs for the request ID.';
     throw error;
   }
   const content = payload?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) { const error: any = new Error('NVIDIA AI returned an empty response. Please retry.'); error.status = 502; throw error; }
+  if (typeof content !== 'string' || !content.trim()) { const error: any = new Error('AI model returned an empty response. Please retry.'); error.status = 502; throw error; }
   return content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 }
 
 function parseJsonObject(text: string): any {
   const source = String(text || '').replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
   const start = source.indexOf('{');
-  if (start < 0) throw new Error('NVIDIA AI did not return structured document data. Please retry with a clearer file.');
+  if (start < 0) throw new Error('AI model did not return structured document data. Please retry with a clearer file.');
   let depth = 0, inString = false, escaped = false;
   for (let i = start; i < source.length; i++) {
     const ch = source[i];
@@ -116,7 +130,7 @@ function parseJsonObject(text: string): any {
     else if (ch === '{') depth++;
     else if (ch === '}' && --depth === 0) return JSON.parse(source.slice(start, i + 1));
   }
-  throw new Error('NVIDIA AI returned incomplete structured data. Please retry with a clearer file.');
+  throw new Error('AI model returned incomplete structured data. Please retry with a clearer file.');
 }
 
 function asText(...values: any[]): string {
@@ -211,7 +225,7 @@ function validateImages(value: any): Array<{ url: string }> {
 function nvidiaOcrEndpoint(): string {
   const endpoint = new URL(String(process.env.NVIDIA_OCR_URL || 'https://ai.api.nvidia.com/v1/cv/nvidia/nemotron-ocr-v2').trim());
   if (endpoint.protocol !== 'https:' || endpoint.hostname !== 'ai.api.nvidia.com' || endpoint.pathname !== '/v1/cv/nvidia/nemotron-ocr-v2') {
-    const error: any = new Error('NVIDIA OCR service URL is not configured correctly.'); error.status = 503; throw error;
+    const error: any = new Error('AI document service URL is not configured correctly.'); error.status = 503; throw error;
   }
   endpoint.search = ''; endpoint.hash = '';
   return endpoint.toString();
@@ -226,8 +240,12 @@ async function callNvidiaOcr(images: Array<{ url: string }>): Promise<any> {
   });
   const payload: any = await upstream.json().catch(() => ({}));
   if (!upstream.ok) {
-    const error: any = new Error(upstream.status === 429 ? 'NVIDIA OCR is busy right now. Please wait and retry.' : 'NVIDIA could not read this document. Try a clearer image or PDF.');
-    error.status = upstream.status === 429 ? 429 : 502; throw error;
+    const upstreamMessage = String(payload?.detail || payload?.message || payload?.error || '').slice(0, 500);
+    const error: any = new Error('AI OCR upstream request failed.');
+    error.status = upstream.status === 429 ? 429 : upstream.status >= 500 ? 502 : 503;
+    error.upstreamStatus = upstream.status; error.code = 'OCR_UPSTREAM_REJECTED'; error.diagnostic = upstreamMessage || `HTTP ${upstream.status}`;
+    error.publicMessage = upstream.status === 429 ? 'AI service is busy right now. Please wait and retry.' : 'AI document service rejected the image. Check Render logs for the request ID.';
+    throw error;
   }
   return payload;
 }
@@ -426,7 +444,7 @@ async function extractSpreadsheet(sheetsInput: any[], selectedType: string) {
       });
     }
   }
-  if (!allItems.length) { const error: any = new Error('NVIDIA could not find an item-name column with recognizable item rows in this workbook. Check the sheet headers and retry.'); error.status = 422; throw error; }
+  if (!allItems.length) { const error: any = new Error('AI model could not find an item-name column with recognizable item rows in this workbook. Check the sheet headers and retry.'); error.status = 422; throw error; }
   textParts.push(`EXTRACTED ROW COUNT: ${allItems.length}`);
   return { form, items: allItems, text: textParts.join('\n\n'), itemCount: allItems.length };
 }
@@ -436,7 +454,7 @@ router.get('/status', (_req, res) => {
   const ocrReady = Boolean(String(process.env.NVIDIA_API_KEY || '').trim());
   const accountReady = Boolean(process.env.BMAX_PHP_ACCOUNT_API_URL && process.env.BMAX_PHP_ACCOUNT_API_TOKEN);
   res.json({ success: true, data: {
-    provider: 'NVIDIA', chatConfigured: chatReady, ocrConfigured: ocrReady,
+    provider: 'AI Model', chatConfigured: chatReady, ocrConfigured: ocrReady,
     accountVerificationConfigured: accountReady, gatewayReady: Boolean(chatReady && ocrReady && accountReady),
     apiKeyStoredOnServer: Boolean(String(process.env.NVIDIA_API_KEY || '').trim()),
     capabilities: ['XVRO chat', 'Universal invoice extraction', 'PDF page OCR', 'Image OCR', 'Excel and CSV column detection'],
@@ -444,7 +462,7 @@ router.get('/status', (_req, res) => {
   } });
 });
 
-// Every XVRO language response is generated by NVIDIA after local B-MAX access
+// Every XVRO language response is generated by the configured AI model after local B-MAX access
 // checks. Business facts, when supplied, are generated by the local read-only SQL tools.
 router.post('/chat', async (req: Request, res: Response) => {
   try {
@@ -463,8 +481,8 @@ router.post('/chat', async (req: Request, res: Response) => {
     const userContent = `${context ? `VERIFIED B-MAX CONTEXT (read-only result):\n${context}\n\n` : ''}USER QUESTION:\n${question}`;
     const messages = history.map(m => `${m.role.toUpperCase()}: ${m.content}`).join('\n\n');
     const answer = await callNvidiaChat(system, `${messages ? `RECENT CHAT HISTORY:\n${messages}\n\n` : ''}${userContent}`, 1600);
-    return res.json({ success: true, data: { answer, provider: 'NVIDIA', model: String(process.env.NVIDIA_CHAT_MODEL || '') } });
-  } catch (err: any) { return safeError(err, res); }
+    return res.json({ success: true, data: { answer, provider: 'AI Model', model: 'AI Model' } });
+  } catch (err: any) { return safeError(err, res, 'chat'); }
 });
 
 // Raw OCR endpoint retained for XVRO screenshot text reading and older desktop builds.
@@ -475,10 +493,10 @@ router.post('/ocr', async (req: Request, res: Response) => {
     const images = validateImages(req.body?.images);
     const data = await callNvidiaOcr(images);
     return res.json({ success: true, data });
-  } catch (err: any) { return safeError(err, res); }
+  } catch (err: any) { return safeError(err, res, 'ocr'); }
 });
 
-// Universal invoice/PDF/image path: OCR detects text, then NVIDIA language AI
+// Universal invoice/PDF/image path: document reading detects text, then the AI language model
 // interprets variable headers, party blocks and item columns into one schema.
 router.post('/extract', async (req: Request, res: Response) => {
   try {
@@ -489,20 +507,20 @@ router.post('/extract', async (req: Request, res: Response) => {
     const ocr = await callNvidiaOcr(images);
     const pages = ocrPagesToText(ocr);
     const extracted = await structureInvoiceText(pages, selectedType);
-    return res.json({ success: true, data: { text: pages.join('\n\n--- PAGE BREAK ---\n\n'), form: extracted.form, items: extracted.items, itemCount: extracted.items.length, provider: 'NVIDIA', model: String(process.env.NVIDIA_CHAT_MODEL || '') } });
-  } catch (err: any) { return safeError(err, res); }
+    return res.json({ success: true, data: { text: pages.join('\n\n--- PAGE BREAK ---\n\n'), form: extracted.form, items: extracted.items, itemCount: extracted.items.length, provider: 'AI Model', model: 'AI Model' } });
+  } catch (err: any) { return safeError(err, res, 'extract'); }
 });
 
 // Excel/CSV workbooks are parsed into cells by B-MAX's existing SheetJS package;
-// NVIDIA detects the actual header row and maps semantic columns, then all rows
+// The AI model detects the actual header row and maps semantic columns, then all rows
 // are normalized without requiring fixed template header names.
 router.post('/extract-spreadsheet', async (req: Request, res: Response) => {
   try {
     const ctx = accountContext(req); await verifyAccountFirm(ctx);
     if (Object.keys(req.body || {}).some(key => !['sheets', 'selectedType'].includes(key))) return res.status(400).json({ success: false, error: 'Unsupported spreadsheet extraction field.' });
     const result = await extractSpreadsheet(req.body?.sheets, String(req.body?.selectedType || 'purchase_invoice').slice(0, 40));
-    return res.json({ success: true, data: { ...result, provider: 'NVIDIA', model: String(process.env.NVIDIA_CHAT_MODEL || '') } });
-  } catch (err: any) { return safeError(err, res); }
+    return res.json({ success: true, data: { ...result, provider: 'AI Model', model: 'AI Model' } });
+  } catch (err: any) { return safeError(err, res, 'extract-spreadsheet'); }
 });
 
 export default router;

@@ -96,7 +96,7 @@ app.use('/api/cloud-backup', cloudBackupRouter);
 app.use('/api/cloud-sync', cloudSyncRouter);
 app.use('/cloud-sync', cloudSyncRouter);
 app.use(accessControl);
-// NVIDIA AI/OCR gateway: validates the central account session and firm ownership before forwarding requests.
+// AI document/chat gateway: validates the central account session and firm ownership before forwarding requests.
 app.use('/api/nvidia-ai', nvidiaAiRouter);
 app.use('/api', router);
 
