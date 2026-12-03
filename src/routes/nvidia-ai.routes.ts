@@ -94,7 +94,12 @@ async function callNvidiaChat(system: string, user: string, maxTokens = 4096): P
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
       temperature: 0,
       top_p: 1,
-      max_tokens: Math.max(256, Math.min(8192, maxTokens)),
+      max_tokens: Math.max(4096, Math.min(8192, maxTokens)),
+      // This reasoning model can spend the entire completion budget on internal
+      // reasoning and return an empty `content` field. Document extraction needs
+      // structured JSON, not a reasoning trace; disabling thinking prevents that
+      // failure mode and materially reduces invoice-import latency.
+      chat_template_kwargs: { enable_thinking: false },
       stream: false,
     }),
     signal: AbortSignal.timeout(90000),
@@ -108,8 +113,17 @@ async function callNvidiaChat(system: string, user: string, maxTokens = 4096): P
     error.publicMessage = upstream.status === 429 ? 'AI service is busy right now. Please wait and retry.' : 'AI chat configuration or request was rejected. Check Render logs for the request ID.';
     throw error;
   }
-  const content = payload?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) { const error: any = new Error('AI model returned an empty response. Please retry.'); error.status = 502; throw error; }
+  const choice = payload?.choices?.[0];
+  const message = choice?.message || {};
+  const content = message?.content;
+  if (typeof content !== 'string' || !content.trim()) {
+    const usage = payload?.usage || {};
+    const responseFields = Object.keys(message || {}).slice(0, 12).join(',') || 'none';
+    const diagnostic = `empty_content; finish_reason=${String(choice?.finish_reason || 'unknown')}; completion_tokens=${Number(usage?.completion_tokens || 0)}; message_fields=${responseFields}`;
+    const error: any = new Error('AI model returned an empty response. Please retry.');
+    error.status = 502; error.code = 'AI_EMPTY_CONTENT'; error.diagnostic = diagnostic;
+    throw error;
+  }
   return content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 }
 
