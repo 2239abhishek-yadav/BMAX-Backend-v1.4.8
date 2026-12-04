@@ -11,8 +11,8 @@ router.post('/exchange',async(req:Request,res:Response)=>{
     const session=sessionDetails(req);const changes=Array.isArray(req.body?.changes)?req.body.changes:[];if(changes.length>25)return res.status(413).json({success:false,error:'A maximum of 25 changes can be synchronized in one batch.'});
     const cursor=Math.max(0,Math.floor(Number(req.body?.cursor)||0));const {endpoint,token}=getConfig();
     const response=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json','x-bmax-api-token':token},body:JSON.stringify({action:'sync_exchange',...session,cursor,changes}),signal:AbortSignal.timeout(45000)});
-    const result:any=await response.json().catch(()=>({}));if(!response.ok||result?.success!==true){const e:any=new Error(result?.error||`Cloud Sync returned HTTP ${response.status}`);e.status=response.status;throw e;}
+    const result:any=await response.json().catch(()=>({}));if(!response.ok||result?.success!==true){const e:any=new Error(result?.error||`Cloud Sync returned HTTP ${response.status}`);e.status=response.status;e.code=String(result?.code||'HOSTINGER_SYNC_ERROR');e.requestId=String(result?.requestId||'');throw e;}
     return res.json({success:true,data:result.data});
-  }catch(err:any){const status=Number(err?.status||502);console.error('[B-MAX Cloud Sync]',{status,error:String(err?.message||'Cloud Sync failed').slice(0,180)});return res.status(status>=400&&status<600?status:502).json({success:false,error:err?.message||'Cloud Sync failed.'});}
+  }catch(err:any){const status=Number(err?.status||502);console.error('[B-MAX Cloud Sync]',{status,error:String(err?.message||'Cloud Sync failed').slice(0,180)});return res.status(status>=400&&status<600?status:502).json({success:false,error:err?.message||'Cloud Sync failed.',code:String(err?.code||'CLOUD_SYNC_RELAY_ERROR'),requestId:String(err?.requestId||'')});}
 });
 export default router;

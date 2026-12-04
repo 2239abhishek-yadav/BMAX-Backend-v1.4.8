@@ -11,6 +11,32 @@ import { assertDocumentItemQuantities } from '../lib/quantityPolicy';
 
 const router = Router();
 
+// Document creation must be all-or-nothing. Previously a late failure (for
+// example while linking a source order/challan or writing its audit record)
+// could return an error after the invoice row had already been committed.
+// That made a retry create another bill while the source document stayed open.
+// This wrapper commits only successful HTTP responses and rolls back every
+// write for 4xx/5xx responses. better-sqlite3 transactions are synchronous here.
+function atomicDocumentCreate(handler: (req: Request, res: Response) => void) {
+  return (req: Request, res: Response, next: any) => {
+    const execute = db.transaction(() => {
+      handler(req, res);
+      if (res.statusCode >= 400) {
+        const rollback:any = new Error('BMAX_DOCUMENT_CREATE_ROLLBACK');
+        rollback.bmaxRollback = true;
+        throw rollback;
+      }
+    });
+    try {
+      execute();
+    } catch (error:any) {
+      if (error?.bmaxRollback) return;
+      if (!res.headersSent) return next(error);
+      console.error('[Documents] Atomic create response failure:', error?.stack || error);
+    }
+  };
+}
+
 const DUE_DATE_DOCUMENT_TYPES = ['sale_invoice','purchase_invoice','sale_order','purchase_order','delivery_challan','purchase_return','sale_return'];
 const VALID_GST_SLABS = [0, 5, 12, 18, 28];
 
@@ -464,7 +490,7 @@ router.get('/:id', (req: Request, res: Response) => {
 });
 
 // POST create document (invoice, order, etc)
-router.post('/', (req: Request, res: Response) => {
+router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
   try {
     const now = new Date().toISOString();
     const id = uuidv4();
@@ -523,6 +549,50 @@ router.post('/', (req: Request, res: Response) => {
       const itemForPrecision:any = db.prepare('SELECT name,decimalEnabled FROM items WHERE id=? AND firmId=? AND isActive=1').get(line.itemId, firmId);
       if (!itemForPrecision) return res.status(400).json({ error: `Item not found or inactive: ${line.name || line.itemId}` });
       assertDocumentItemQuantities(itemForPrecision, line);
+    }
+    // Idempotent purchase conversion: if the same source lines and quantities
+    // have already been committed by a prior request whose HTTP response was
+    // lost, return that existing bill instead of creating a second invoice.
+    // This also repairs a stale source status from the authoritative allocations.
+    if (String(documentType)==='purchase_invoice' && sourceDocumentIdsJson) {
+      let requestedSourceIds:string[]=[];
+      try { const parsed=JSON.parse(String(sourceDocumentIdsJson)); requestedSourceIds=Array.isArray(parsed)?Array.from(new Set(parsed.map((x:any)=>String(x).trim()).filter(Boolean))):[]; } catch { requestedSourceIds=[]; }
+      const requestedLines = new Map<string,number>();
+      for (const line of (Array.isArray(items)?items:[])) {
+        const sid=String(line?.sourceDocumentId||'').trim(); const sourceItemId=String(line?.sourceDocumentItemId||'').trim();
+        if (!sid || !sourceItemId) continue;
+        const item:any=line.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type FROM items WHERE id=? AND firmId=?').get(line.itemId,firmId):null;
+        const resolved=resolveLineUnit(String(firmId),'purchase_invoice',item,line);
+        const key=`${sid}|${sourceItemId}`;
+        requestedLines.set(key,(requestedLines.get(key)||0)+Math.max(0,Number(resolved.baseQuantity)||0));
+      }
+      if (requestedSourceIds.length && requestedLines.size) {
+        const placeholders=requestedSourceIds.map(()=>'?').join(',');
+        const candidates:any[]=db.prepare(`SELECT DISTINCT d.* FROM documents d JOIN document_items di ON di.documentId=d.id WHERE d.firmId=? AND d.documentType='purchase_invoice' AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft','hold') AND di.sourceDocumentId IN (${placeholders}) ORDER BY d.createdAt DESC`).all(firmId,...requestedSourceIds) as any[];
+        for (const candidate of candidates) {
+          const priorItems:any[]=db.prepare('SELECT sourceDocumentId,sourceDocumentItemId,COALESCE(baseQuantity,quantity) AS baseQuantity FROM document_items WHERE documentId=?').all(candidate.id) as any[];
+          const priorMap=new Map<string,number>();
+          for (const row of priorItems) { const key=`${String(row.sourceDocumentId||'')}|${String(row.sourceDocumentItemId||'')}`; if(!row.sourceDocumentId||!row.sourceDocumentItemId) continue; priorMap.set(key,(priorMap.get(key)||0)+Math.max(0,Number(row.baseQuantity)||0)); }
+          const exactRetry=Array.from(requestedLines.entries()).every(([key,qty])=>Number(priorMap.get(key)||0)+0.0001>=qty);
+          if (!exactRetry) continue;
+          for (const sid of requestedSourceIds) {
+            const src:any=db.prepare('SELECT * FROM documents WHERE id=? AND firmId=? AND isDeleted=0').get(sid,firmId);
+            if (!src) continue;
+            const srcItems:any[]=db.prepare('SELECT * FROM document_items WHERE documentId=?').all(sid) as any[];
+            let remaining=0;
+            for (const sourceItem of srcItems) {
+              const original=Math.max(0,Number(sourceItem.baseQuantity||sourceItem.quantity||0));
+              if (!sourceItem.itemId || original<=0) continue;
+              const allocated=Number((db.prepare(`SELECT COALESCE(SUM(COALESCE(di.baseQuantity,di.quantity)),0) qty FROM document_items di JOIN documents td ON td.id=di.documentId WHERE td.firmId=? AND td.isDeleted=0 AND td.status NOT IN ('cancelled','draft','hold') AND di.sourceDocumentId=? AND di.sourceDocumentItemId=?`).get(firmId,sid,sourceItem.id) as any)?.qty||0);
+              remaining+=Math.max(0,original-allocated);
+            }
+            db.prepare('UPDATE documents SET status=?,updatedAt=? WHERE id=? AND firmId=?').run(remaining<=0.0001?'completed':'active',now,sid,firmId);
+          }
+          const existingDoc=db.prepare('SELECT * FROM documents WHERE id=? AND firmId=?').get(candidate.id,firmId) as any;
+          const existingItems=db.prepare('SELECT * FROM document_items WHERE documentId=?').all(candidate.id);
+          return res.status(200).json({success:true,data:{...existingDoc,items:existingItems},alreadyConverted:true});
+        }
+      }
     }
     // Purchase Return and Purchase Challan are document quantities, never
     // negative quantities. Negative-stock policy only controls whether stock
@@ -1032,10 +1102,21 @@ router.post('/', (req: Request, res: Response) => {
     }
     res.status(201).json({ success: true, data: { ...doc as any, items: docItems } });
   } catch (err: any) {
-    console.error('[Documents] Create error:', err);
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    // Keep detailed SQL/stack/path information in the local backend log only.
+    // Return a safe, actionable error identity so support can diagnose failures
+    // without exposing filesystem paths, SQL text, or stack traces to customers.
+    const diagnosticId = uuidv4();
+    const rawName = String(err?.name || err?.constructor?.name || 'Error');
+    const rawCode = String(err?.code || err?.errno || 'UNCLASSIFIED');
+    const errorName = rawName.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 60) || 'Error';
+    const errorCode = rawCode.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80) || 'UNCLASSIFIED';
+    console.error(`[Documents] Create error [${diagnosticId}]`, err?.stack || err);
+    res.status(500).json({
+      error: 'Document could not be saved. Please retry or contact B-MAX support.',
+      code: 'DOCUMENT_CREATE_FAILED', errorName, errorCode, diagnosticId
+    });
   }
-});
+}));
 
 // Convert selected pending sales orders / delivery challans into one sales invoice.
 // Source documents are marked completed and their already-applied stock movement is reversed
