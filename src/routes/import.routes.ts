@@ -226,7 +226,9 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
     const existingCodes = new Set(existingItems.map((i: any) => (i.itemCode || '').trim().toLowerCase()).filter(Boolean));
     const allowDuplicateCodeRow = db.prepare("SELECT settingValue FROM firm_settings WHERE firmId=? AND settingType='items' AND settingKey='allowDuplicateItemCode'").get(firmId) as any;
     const allowDuplicateItemCode = String(allowDuplicateCodeRow?.settingValue) === 'true';
-    const allowDuplicateItems = getModuleSettings(String(firmId), 'items').allowDuplicateItems;
+    const itemSettings = getModuleSettings(String(firmId), 'items');
+    const allowDuplicateItems = itemSettings.allowDuplicateItems;
+    const allowDuplicateBarcode = itemSettings.allowDuplicateBarcode;
     const existingBarcodeOwners = new Map<string, string>();
     for (const item of existingItems) {
       const key = cellStr(item.barcode).trim().toLowerCase();
@@ -275,14 +277,14 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
       if (!name) errs.push('Name is required');
       if (!['PRODUCT', 'SERVICE'].includes(type)) errs.push(`Type must be PRODUCT or SERVICE (got "${type}")`);
       if (itemCode && existingCodes.has(itemCode.toLowerCase()) && !allowDuplicateItemCode) errs.push(`Item code "${itemCode}" already exists`);
-      if (barcode) {
+      if (barcode && !allowDuplicateBarcode) {
         const key = barcode.trim().toLowerCase();
         const itemName = name.trim().toLowerCase();
         const existingOwner = existingBarcodeOwners.get(key);
         const importedOwner = seenImportBarcodes.get(key);
         const sameExistingItemWillBeReused = !allowDuplicateItems && existingOwner === itemName;
         const sameImportedItemWillBeReused = !allowDuplicateItems && importedOwner === itemName;
-        if ((existingOwner && !sameExistingItemWillBeReused) || (importedOwner && !sameImportedItemWillBeReused)) errs.push(`Barcode "${barcode}" is already assigned. Every separate item must have a unique barcode.`);
+        if ((existingOwner && !sameExistingItemWillBeReused) || (importedOwner && !sameImportedItemWillBeReused)) errs.push(`Barcode "${barcode}" is already assigned. Enable Allow Duplicate Barcode in Item Settings to reuse it.`);
         if (!seenImportBarcodes.has(key)) seenImportBarcodes.set(key, itemName);
       }
       if (salePrice < 0) errs.push('Selling Rate cannot be negative');
@@ -327,7 +329,9 @@ router.post('/items/commit', (req: Request, res: Response) => {
     const now = new Date().toISOString();
     let inserted = 0, updated = 0, skipped = 0;
     const failedRows: Array<{ rowNum: number; itemName: string; error: string }> = [];
-    const allowDuplicateItems = getModuleSettings(String(firmId), 'items').allowDuplicateItems;
+    const itemSettings = getModuleSettings(String(firmId), 'items');
+    const allowDuplicateItems = itemSettings.allowDuplicateItems;
+    const allowDuplicateBarcode = itemSettings.allowDuplicateBarcode;
     const importBarcodeOwners = new Map<string, string>();
 
     const insertStmt = db.prepare(`
@@ -362,12 +366,12 @@ router.post('/items/commit', (req: Request, res: Response) => {
         assertItemQuantityPrecision({name:d.name,decimalEnabled}, d.minStockLevel ?? d.minStock ?? 0, 'Minimum stock level');
         const existing = allowDuplicateItems ? null : db.prepare('SELECT id,type,currentStock FROM items WHERE firmId = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND isActive=1 LIMIT 1').get(firmId, d.name) as any;
         const normalizedBarcode = cellStr(d.barcode).trim().toLowerCase();
-        if (normalizedBarcode) {
+        if (normalizedBarcode && !allowDuplicateBarcode) {
           const duplicateBarcode = db.prepare("SELECT id FROM items WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(firmId, normalizedBarcode) as any;
-          if (duplicateBarcode && String(duplicateBarcode.id) !== String(existing?.id || '')) throw new Error(`Barcode already assigned to another item: ${d.barcode}. Every item must have a unique barcode.`);
+          if (duplicateBarcode && String(duplicateBarcode.id) !== String(existing?.id || '')) throw new Error(`Barcode already assigned to another item: ${d.barcode}. Enable Allow Duplicate Barcode in Item Settings.`);
           const priorName = importBarcodeOwners.get(normalizedBarcode);
           const currentName = String(d.name || '').trim().toLowerCase();
-          if (priorName && (allowDuplicateItems || priorName !== currentName)) throw new Error(`Duplicate barcode in this Excel file: ${d.barcode}. Every separate item must have a unique barcode.`);
+          if (priorName && (allowDuplicateItems || priorName !== currentName)) throw new Error(`Duplicate barcode in this Excel file: ${d.barcode}. Enable Allow Duplicate Barcode in Item Settings.`);
         }
         const masters = resolveOrCreateItemMasters(firmId, d, now);
         d.unitId = masters.unitId; d.secondaryUnitId = masters.secondaryUnitId; d.categoryId = masters.categoryId; d.companyId = masters.companyId;

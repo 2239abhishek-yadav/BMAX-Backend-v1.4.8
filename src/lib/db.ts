@@ -39,6 +39,10 @@ export function initializeDatabase() {
       country TEXT DEFAULT 'India',
       gstin TEXT,
       gstType TEXT DEFAULT 'regular',
+      sezType TEXT DEFAULT NULL,
+      lutNumber TEXT,
+      lutValidFrom TEXT,
+      lutValidTo TEXT,
       vatRate REAL DEFAULT 5,
       pan TEXT,
       tan TEXT,
@@ -1053,18 +1057,27 @@ export function initializeDatabase() {
     if (!itemCols.includes('sku')) db.exec('ALTER TABLE items ADD COLUMN sku TEXT');
     if (!itemCols.includes('barcode')) db.exec('ALTER TABLE items ADD COLUMN barcode TEXT');
     db.exec("CREATE INDEX IF NOT EXISTS idx_items_search ON items(firmId, name, itemCode, sku, barcode)");
-    // Barcode is ALWAYS unique per firm, independent of the Allow Duplicate Items setting.
-    // The setting controls item-name duplicates only. Keep a normalized unique index so
-    // whitespace/case variants cannot silently create the same barcode twice.
-    try {
-      db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_items_barcode_unique_normalized ON items(firmId, lower(trim(barcode))) WHERE barcode IS NOT NULL AND TRIM(barcode) <> '' ");
-    } catch (barcodeIndexError:any) {
-      // Never delete or rewrite existing items automatically. API validation below still
-      // rejects every new duplicate; log the exact pre-existing conflicts for safe review.
-      const barcodeConflicts = db.prepare("SELECT firmId, lower(trim(barcode)) AS barcodeKey, COUNT(*) AS duplicateCount, GROUP_CONCAT(id) AS itemIds FROM items WHERE barcode IS NOT NULL AND TRIM(barcode)<>'' GROUP BY firmId, lower(trim(barcode)) HAVING COUNT(*)>1 LIMIT 100").all();
-      console.error('[DB] Barcode uniqueness index could not be created. Existing duplicate barcodes require review:', barcodeIndexError?.message || barcodeIndexError, JSON.stringify(barcodeConflicts));
+    // Barcode uniqueness is controlled by the per-firm Item Settings toggle.
+    // Older releases created a UNIQUE expression index. Remove every legacy
+    // user-created UNIQUE index whose definition references barcode (not just
+    // one historical name), otherwise SQLite throws SQLITE_CONSTRAINT_UNIQUE
+    // before the setting can take effect and the UI only shows a generic error.
+    db.exec('DROP INDEX IF EXISTS idx_items_barcode_unique_normalized');
+    const itemIndexes = db.prepare("PRAGMA index_list('items')").all() as any[];
+    for (const index of itemIndexes) {
+      if (Number(index.unique) !== 1 || String(index.origin || '') === 'pk' || String(index.name || '').startsWith('sqlite_autoindex_')) continue;
+      const indexRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(String(index.name)) as any;
+      const indexSql = String(indexRow?.sql || '');
+      const indexColumns = db.prepare(`PRAGMA index_xinfo("${String(index.name).replace(/"/g, '""')}")`).all() as any[];
+      const referencesBarcode = /\bbarcode\b/i.test(indexSql) || indexColumns.some((column:any) => String(column.name || '').toLowerCase() === 'barcode');
+      if (referencesBarcode) {
+        const safeName = String(index.name).replace(/"/g, '""');
+        db.exec(`DROP INDEX IF EXISTS "${safeName}"`);
+      }
     }
+    // Keep only non-unique lookup indexes so duplicate barcode matching stays fast.
     db.exec("CREATE INDEX IF NOT EXISTS idx_items_barcode_lookup ON items(firmId, barcode) WHERE barcode IS NOT NULL AND TRIM(barcode) <> ''");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_items_barcode_lookup_normalized ON items(firmId, lower(trim(barcode))) WHERE barcode IS NOT NULL AND TRIM(barcode) <> ''");
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_items_sku_unique ON items(firmId, sku) WHERE sku IS NOT NULL AND TRIM(sku) <> ''");
   } catch (e) { console.warn('[DB] item search migration:', (e as any).message); }
   try {
@@ -1099,6 +1112,28 @@ export function initializeDatabase() {
     const firmCols = (db.prepare("PRAGMA table_info(firms)").all() as any[]).map(c=>c.name);
     if (!firmCols.includes('proformaNumber')) db.exec("ALTER TABLE firms ADD COLUMN proformaNumber INTEGER DEFAULT 1");
   } catch(e) { console.warn('[DB] proforma numbering migration:', (e as any).message); }
+
+  // GST scheme setup migration: SEZ classification and LUT/Bond metadata. Existing firms remain unchanged.
+  try {
+    const cols = (db.prepare('PRAGMA table_info(firms)').all() as any[]).map(c=>c.name);
+    if (!cols.includes('sezType')) db.exec('ALTER TABLE firms ADD COLUMN sezType TEXT');
+    if (!cols.includes('lutNumber')) db.exec('ALTER TABLE firms ADD COLUMN lutNumber TEXT');
+    if (!cols.includes('lutValidFrom')) db.exec('ALTER TABLE firms ADD COLUMN lutValidFrom TEXT');
+    if (!cols.includes('lutValidTo')) db.exec('ALTER TABLE firms ADD COLUMN lutValidTo TEXT');
+  } catch (e) { console.warn('[DB] GST SEZ metadata migration skipped:', (e as any).message); }
+
+  // GST transaction-entry metadata (additive/backwards-compatible).
+  // Values are explicit user selections; a zero tax rate is never used to infer treatment.
+  try {
+    const cols = (db.prepare('PRAGMA table_info(documents)').all() as any[]).map(c=>c.name);
+    const add = (name:string, type:string) => { if (!cols.includes(name)) db.exec(`ALTER TABLE documents ADD COLUMN ${name} ${type}`); };
+    add('gstSupplyTreatment','TEXT');
+    add('gstReverseCharge','INTEGER DEFAULT 0');
+    add('gstClassificationReviewed','INTEGER DEFAULT 0');
+    add('gstLutBondNumber','TEXT');
+    add('gstLutBondDate','TEXT');
+    add('gstPlaceOfSupply','TEXT');
+  } catch(e) { console.warn('[DB] GST transaction metadata migration skipped:', (e as any).message); }
 
   // In-place migration: preserve a separate Entry Date on every document.
   // Older documents used documentDate as their effective entry date, so backfill
@@ -1404,6 +1439,9 @@ export function initializeDatabase() {
     addColumn('payroll_items', 'leaveDays', 'REAL DEFAULT 0');
     addColumn('payroll_items', 'weeklyOffDays', 'REAL DEFAULT 0');
     addColumn('payroll_items', 'paymentId', 'TEXT');
+    addColumn('expenses', 'payrollRunId', 'TEXT');
+    addColumn('expenses', 'payrollItemId', 'TEXT');
+    addColumn('expenses', 'paymentId', 'TEXT');
     addColumn('payroll_items', 'paidAt', 'TEXT');
     addColumn('payroll_items', 'salaryBasisDays', 'REAL DEFAULT 0');
 
@@ -1564,6 +1602,65 @@ export function initializeDatabase() {
     console.error('[DB] Subscription schema migration failed:', (e as any)?.stack || (e as any)?.message || e);
     throw e;
   }
+
+  // GST Step 5: retain imported GSTR-2B supplier invoice rows for firm-scoped reconciliation.
+  db.exec(`CREATE TABLE IF NOT EXISTS gst_2b_entries (
+    id TEXT PRIMARY KEY,
+    firmId TEXT NOT NULL,
+    taxPeriod TEXT NOT NULL,
+    supplierGstin TEXT NOT NULL,
+    supplierName TEXT,
+    invoiceNumber TEXT NOT NULL,
+    invoiceDate TEXT NOT NULL,
+    taxableValue REAL NOT NULL DEFAULT 0,
+    igst REAL NOT NULL DEFAULT 0,
+    cgst REAL NOT NULL DEFAULT 0,
+    sgst REAL NOT NULL DEFAULT 0,
+    cess REAL NOT NULL DEFAULT 0,
+    invoiceValue REAL NOT NULL DEFAULT 0,
+    documentType TEXT NOT NULL DEFAULT 'invoice',
+    originalInvoiceNumber TEXT,
+    sourceFile TEXT,
+    importedAt TEXT NOT NULL,
+    FOREIGN KEY (firmId) REFERENCES firms(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_gst_2b_firm_period ON gst_2b_entries(firmId,taxPeriod);
+  CREATE INDEX IF NOT EXISTS idx_gst_2b_supplier_invoice ON gst_2b_entries(firmId,supplierGstin,invoiceNumber,invoiceDate);
+  `);
+  // Upgrade databases created before note/amendment identity was stored.
+  const gst2bCols = new Set((db.prepare('PRAGMA table_info(gst_2b_entries)').all() as any[]).map((c:any)=>c.name));
+  if (!gst2bCols.has('documentType')) db.exec("ALTER TABLE gst_2b_entries ADD COLUMN documentType TEXT NOT NULL DEFAULT 'invoice'");
+  if (!gst2bCols.has('originalInvoiceNumber')) db.exec('ALTER TABLE gst_2b_entries ADD COLUMN originalInvoiceNumber TEXT');
+
+  // GST completion: separate 2A/2B source stores, immutable import snapshots, and effective-dated composition rates.
+  db.exec(`CREATE TABLE IF NOT EXISTS gst_2a_entries (
+    id TEXT PRIMARY KEY, firmId TEXT NOT NULL, taxPeriod TEXT NOT NULL,
+    supplierGstin TEXT NOT NULL, supplierName TEXT, invoiceNumber TEXT NOT NULL, invoiceDate TEXT NOT NULL,
+    taxableValue REAL NOT NULL DEFAULT 0, igst REAL NOT NULL DEFAULT 0, cgst REAL NOT NULL DEFAULT 0,
+    sgst REAL NOT NULL DEFAULT 0, cess REAL NOT NULL DEFAULT 0, invoiceValue REAL NOT NULL DEFAULT 0, documentType TEXT NOT NULL DEFAULT 'invoice', originalInvoiceNumber TEXT,
+    sourceFile TEXT, importedAt TEXT NOT NULL, FOREIGN KEY(firmId) REFERENCES firms(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_gst_2a_firm_period ON gst_2a_entries(firmId,taxPeriod);
+  CREATE INDEX IF NOT EXISTS idx_gst_2a_supplier_invoice ON gst_2a_entries(firmId,supplierGstin,invoiceNumber,invoiceDate);
+  CREATE TABLE IF NOT EXISTS gst_import_history (
+    id TEXT PRIMARY KEY, firmId TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('2A','2B')),
+    taxPeriod TEXT NOT NULL, sourceFile TEXT, importedAt TEXT NOT NULL, rowCount INTEGER NOT NULL DEFAULT 0,
+    snapshotJson TEXT NOT NULL, FOREIGN KEY(firmId) REFERENCES firms(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_gst_import_history ON gst_import_history(firmId,source,taxPeriod,importedAt);
+  CREATE TABLE IF NOT EXISTS gst_composition_rates (
+    id TEXT PRIMARY KEY, firmId TEXT NOT NULL, taxpayerCategory TEXT NOT NULL,
+    supplyType TEXT NOT NULL, rate REAL NOT NULL CHECK(rate>=0 AND rate<=100),
+    effectiveFrom TEXT NOT NULL, effectiveTo TEXT, sourceReference TEXT, createdAt TEXT NOT NULL,
+    FOREIGN KEY(firmId) REFERENCES firms(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_gst_composition_rates ON gst_composition_rates(firmId,taxpayerCategory,supplyType,effectiveFrom);
+  `);
+  db.exec(`CREATE TABLE IF NOT EXISTS gst_itc_adjustments (
+    id TEXT PRIMARY KEY, firmId TEXT NOT NULL, adjustmentDate TEXT NOT NULL, adjustmentType TEXT NOT NULL CHECK(adjustmentType IN ('reversal','reclaim')),
+    reasonCode TEXT NOT NULL, description TEXT, igst REAL NOT NULL DEFAULT 0, cgst REAL NOT NULL DEFAULT 0, sgst REAL NOT NULL DEFAULT 0, cess REAL NOT NULL DEFAULT 0,
+    referenceNumber TEXT, createdAt TEXT NOT NULL, FOREIGN KEY(firmId) REFERENCES firms(id) ON DELETE CASCADE
+  ); CREATE INDEX IF NOT EXISTS idx_gst_itc_adjustments_period ON gst_itc_adjustments(firmId,adjustmentDate);`);
 
   // v1.4.7 opening-stock reconciliation: repair legacy items whose opening quantity
   // was saved but currentStock stayed at zero. Never overwrite a stock balance if

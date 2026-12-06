@@ -314,7 +314,7 @@ export const VISIBILITY_MODULES = [
   // HR / Payroll
   'employees', 'attendance', 'payroll',
   // Utilities & Tools
-  'utility_non_working_data', 'utility_data_backup', 'utility_merge_master', 'utility_invoice_design', 'utility_invoice_template', 'utility_barcode_template', 'utility_download_invoice_design', 'utility_recycle_bin', 'utility_import_method', 'utility_new_financial_year', 'utility_transaction_locking', 'utility_datasync_details', 'utility_tally_export', 'utility_export_import_manager',
+  'utility_non_working_data', 'utility_data_backup', 'utility_merge_master', 'utility_invoice_design', 'utility_invoice_template', 'utility_barcode_template', 'utility_download_invoice_design', 'utility_recycle_bin', 'utility_import_method', 'utility_new_financial_year', 'utility_transaction_locking', 'utility_tally_export', 'utility_export_import_manager',
 ] as const;
 
 export type VisibilityKey = typeof VISIBILITY_MODULES[number];

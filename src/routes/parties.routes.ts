@@ -413,8 +413,12 @@ router.get('/:id/statement', (req: Request, res: Response) => {
 // balance-query failure cannot hide saved invoices from LAST 5 TRANSACTIONS.
 router.get('/:id/recent-transactions', (req: Request, res: Response) => {
   try {
-    const party = db.prepare('SELECT id, firmId, name FROM parties WHERE id = ?').get(req.params.id) as any;
-    if (!party) return res.status(404).json({ success: false, error: 'Party not found' });
+    // The access-control middleware runs before nested route params are populated.
+    // Require explicit firm context and bind the requested party to that firm.
+    const firmId = String(req.query.firmId || '').trim();
+    if (!firmId) return res.status(400).json({ success: false, error: 'firmId required', code: 'FIRM_CONTEXT_REQUIRED' });
+    const party = db.prepare('SELECT id, firmId, name FROM parties WHERE id = ? AND firmId = ?').get(req.params.id, firmId) as any;
+    if (!party) return res.status(404).json({ success: false, error: 'Party not found in the selected company' });
 
     // Older customer databases may be missing newer optional document columns.
     // Build the projection from the actual SQLite schema instead of allowing an
@@ -443,8 +447,11 @@ router.get('/:id/recent-transactions', (req: Request, res: Response) => {
     if (documentColumns.has('isDeleted')) predicates.push('COALESCE(d.isDeleted,0) = 0');
     if (documentColumns.has('status')) predicates.push("LOWER(COALESCE(d.status,'active')) NOT IN ('hold','draft','cancelled')");
 
-    const allowedTypes = ['sale_invoice','purchase_invoice','sale_return','purchase_return',
-      'sale_order','purchase_order','sale_quotation','delivery_challan','expense','other_income'];
+    const salesOnly = String(req.query.side || '').toLowerCase() === 'sales';
+    const allowedTypes = salesOnly
+      ? ['sale_invoice','sale_return','sale_order','sale_quotation','delivery_challan']
+      : ['sale_invoice','purchase_invoice','sale_return','purchase_return',
+         'sale_order','purchase_order','sale_quotation','delivery_challan','expense','other_income'];
     predicates.push(`d.documentType IN (${allowedTypes.map(() => '?').join(',')})`);
     params.push(...allowedTypes);
 
@@ -469,8 +476,22 @@ router.get('/:id/recent-transactions', (req: Request, res: Response) => {
     const recentTransactions = db.prepare(
       `SELECT ${projection} ${advanceProjection} FROM documents d WHERE ${predicates.join(' AND ')} ORDER BY ${order.join(', ')} LIMIT 5`
     ).all(...params);
+    // POS customer summary: lifetime billed sales value, excluding purchases.
+    // Reuse the same firm/party attribution rules as the transaction history.
+    const shoppingPredicates = ['d.firmId = ?', "d.documentType = 'sale_invoice'"];
+    const shoppingParams:any[] = [party.firmId];
+    if (documentColumns.has('isDeleted')) shoppingPredicates.push('COALESCE(d.isDeleted,0)=0');
+    if (documentColumns.has('status')) shoppingPredicates.push("LOWER(COALESCE(d.status,'active')) NOT IN ('hold','draft','cancelled')");
+    if (documentColumns.has('partyId')) {
+      shoppingPredicates.push(`(d.partyId = ? OR (${nameMatch}))`);
+      shoppingParams.push(party.id, party.name);
+    } else {
+      shoppingPredicates.push(nameMatch);
+      shoppingParams.push(party.name);
+    }
+    const totalShopping = Number((db.prepare(`SELECT COALESCE(SUM(COALESCE(d.total,0)),0) AS total FROM documents d WHERE ${shoppingPredicates.join(' AND ')}`).get(...shoppingParams) as any)?.total || 0);
 
-    return res.json({ success: true, data: { partyId: party.id, firmId: party.firmId, recentTransactions } });
+    return res.json({ success: true, data: { partyId: party.id, firmId: party.firmId, recentTransactions, totalShopping } });
   } catch (err: any) {
     console.error('[PartyRecentTransactions] Failed to load party history:', err?.message || err);
     return res.status(500).json({ success: false, error: 'Unable to load party transactions', detail: 'The operation could not be completed.' });

@@ -369,9 +369,10 @@ router.post('/', (req: Request, res: Response) => {
       const duplicateName = db.prepare("SELECT id FROM items WHERE firmId=? AND isActive=1 AND lower(trim(name))=lower(trim(?)) LIMIT 1").get(firmId, normalizedName) as any;
       if (duplicateName) return res.status(409).json({ error: 'Item name already exists. Enable Allow Duplicate Items in Item Settings to create another item with the same name.' });
     }
-    if (normalizedBarcode) {
+    const allowDuplicateBarcode = getModuleSettings(String(firmId), 'items').allowDuplicateBarcode;
+    if (normalizedBarcode && !allowDuplicateBarcode) {
       const duplicateBarcode = db.prepare("SELECT id FROM items WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(firmId, normalizedBarcode) as any;
-      if (duplicateBarcode) return res.status(409).json({ error: 'Barcode already exists. Every item must have a unique barcode; enter a different barcode.' });
+      if (duplicateBarcode) return res.status(409).json({ error: 'Barcode already exists. Disable Allow Duplicate Barcode in Item Settings or enter a different barcode.' });
     }
 
     // Unit 2 (secondary/larger unit) is optional, but if provided it must have a
@@ -482,9 +483,10 @@ router.put('/:id', (req: Request, res: Response) => {
       const duplicateName = db.prepare("SELECT id FROM items WHERE firmId=? AND id<>? AND isActive=1 AND lower(trim(name))=lower(trim(?)) LIMIT 1").get(req.body.firmId, req.params.id, normalizedName) as any;
       if (duplicateName) return res.status(409).json({ error: 'Item name already exists. Enable Allow Duplicate Items in Item Settings to create another item with the same name.' });
     }
-    if (normalizedBarcode) {
+    const allowDuplicateBarcode = getModuleSettings(String(req.body.firmId), 'items').allowDuplicateBarcode;
+    if (normalizedBarcode && !allowDuplicateBarcode) {
       const duplicateBarcode = db.prepare("SELECT id FROM items WHERE firmId=? AND id<>? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(req.body.firmId, req.params.id, normalizedBarcode) as any;
-      if (duplicateBarcode) return res.status(409).json({ error: 'Barcode already exists. Every item must have a unique barcode; enter a different barcode.' });
+      if (duplicateBarcode) return res.status(409).json({ error: 'Barcode already exists. Disable Allow Duplicate Barcode in Item Settings or enter a different barcode.' });
     }
 
     db.prepare(`

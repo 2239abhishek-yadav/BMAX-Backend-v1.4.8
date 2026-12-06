@@ -4,6 +4,7 @@ import { db } from '../lib/db';
 import { recalcDocumentStatus, applyFunds } from '../lib/ledger';
 
 const router = Router();
+function paymentDateLocked(firmId:string,date:string){try{return db.prepare(`SELECT lockDate,note FROM utility_transaction_locks WHERE firmId=? AND lockDate>=? AND lockType IN ('ALL','PAYMENT') ORDER BY lockDate ASC LIMIT 1`).get(firmId,date) as any;}catch{return null;}}
 
 router.get('/', (req: Request, res: Response) => {
   try {
@@ -62,7 +63,7 @@ router.get('/recycle-bin', (req: Request, res: Response) => {
 
 router.patch('/:id/trash', (req: Request, res: Response) => {
   try {
-    const r=db.prepare('UPDATE payments SET isDeleted=1, updatedAt=? WHERE id=? AND firmId=?').run(new Date().toISOString(),req.params.id,req.body?.firmId || '');
+    const existing:any=db.prepare('SELECT firmId,paymentDate FROM payments WHERE id=? AND firmId=?').get(req.params.id,req.body?.firmId||'');if(!existing)return res.status(404).json({error:'Payment not found'});const lock=paymentDateLocked(String(existing.firmId),String(existing.paymentDate||'').slice(0,10));if(lock)return res.status(423).json({error:`This payment is locked through ${lock.lockDate}.`});const r=db.prepare('UPDATE payments SET isDeleted=1, updatedAt=? WHERE id=? AND firmId=?').run(new Date().toISOString(),req.params.id,req.body?.firmId || '');
     if (!r.changes) return res.status(404).json({error:'Payment not found'});
     res.json({success:true,message:'Payment moved to trash'});
   } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
@@ -74,6 +75,7 @@ router.patch('/:id/restore', (req: Request, res: Response) => {
     const payment=db.prepare('SELECT * FROM payments WHERE id=?').get(req.params.id) as any;
     if(!payment) return res.status(404).json({error:'Payment not found'});
     if(Number(payment.isDeleted||0)!==1) return res.json({success:true,data:payment});
+    const lock=paymentDateLocked(String(payment.firmId),String(payment.paymentDate||'').slice(0,10));if(lock)return res.status(423).json({error:`This payment is locked through ${lock.lockDate} and cannot be restored until it is unlocked.`});
     const run=db.transaction(()=>{
       db.prepare('UPDATE payments SET isDeleted=0, updatedAt=? WHERE id=?').run(now,req.params.id);
       const allocs=db.prepare('SELECT documentId FROM payment_allocations WHERE paymentId=?').all(req.params.id) as any[];
@@ -108,51 +110,10 @@ router.get('/:id', (req: Request, res: Response) => {
 // POS payments are intentionally unallocated at this stage; the final invoice flow
 // handles the bill reconciliation. This prevents duplicate ledger entries while still
 // preserving the previous payment version for recovery.
-router.post('/replace-pos', (req: Request, res: Response) => {
-  try {
-    const now = new Date().toISOString();
-    const { firmId, oldPaymentIds = [], entries = [] } = req.body || {};
-    if (!firmId || !Array.isArray(oldPaymentIds) || !oldPaymentIds.length || !Array.isArray(entries) || !entries.length) {
-      return res.status(400).json({ error: 'firmId, oldPaymentIds and entries are required' });
-    }
-    const oldPayments = oldPaymentIds.map((id:string) => db.prepare('SELECT * FROM payments WHERE id=? AND firmId=?').get(id, firmId) as any);
-    if (oldPayments.some((p:any) => !p)) return res.status(404).json({ error: 'Previous POS payment not found' });
-    if (oldPayments.some((p:any) => Number(p.isDeleted || 0) === 1)) return res.status(409).json({ error: 'A previous POS payment is already in the recycle bin' });
-    for (const p of oldPayments) {
-      const allocationCount = Number((db.prepare('SELECT COUNT(*) AS c FROM payment_allocations WHERE paymentId=?').get(p.id) as any)?.c || 0);
-      if (allocationCount > 0 || p.linkedDocumentId) {
-        return res.status(409).json({ error: 'This payment is already linked to a transaction and cannot be replaced from POS.' });
-      }
-    }
-    const cleanEntries = entries.map((e:any) => ({
-      type: 'payment_in', partyId: e.partyId || null, partyName: e.partyName,
-      amount: Number(e.amount), paymentMethod: e.paymentMethod || 'cash', bankId: e.bankId || null,
-      receiptNumber: e.receiptNumber || null, paymentDate: e.paymentDate || now.slice(0,10),
-      reference: e.reference || 'POS Payment', description: e.description || 'POS payment collected before bill creation'
-    }));
-    if (cleanEntries.some((e:any) => !e.partyName || !Number.isFinite(e.amount) || e.amount <= 0 || !e.paymentDate)) {
-      return res.status(400).json({ error: 'Invalid replacement payment' });
-    }
-    const created:any[] = [];
-    const run = db.transaction(() => {
-      for (const p of oldPayments) {
-        applyFunds(firmId, p.paymentMethod, p.bankId, Number(p.amount) || 0, -1, now);
-        db.prepare('UPDATE payments SET isDeleted=1, updatedAt=? WHERE id=? AND firmId=?').run(now, p.id, firmId);
-      }
-      const insert = db.prepare(`INSERT INTO payments (id, firmId, type, partyId, partyName, amount, paymentMethod, bankId,
-          receiptNumber, paymentDate, reference, description, linkedDocumentId, createdAt, updatedAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const e of cleanEntries) {
-        const id = uuidv4();
-        insert.run(id, firmId, e.type, e.partyId, e.partyName, e.amount, e.paymentMethod, e.bankId,
-          e.receiptNumber, e.paymentDate, e.reference, e.description, null, now, now);
-        applyFunds(firmId, e.paymentMethod, e.bankId, e.amount, 1, now);
-        created.push(db.prepare('SELECT * FROM payments WHERE id=?').get(id));
-      }
-    });
-    run();
-    res.json({ success: true, data: created });
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+router.post('/replace-pos', (_req: Request, res: Response) => {
+  // POS payment details are draft-only. Posting is permitted only inside the
+  // atomic invoice creation transaction; stale clients must not create advances.
+  return res.status(409).json({ error: 'POS payment details are draft-only. Save the POS invoice to post the payment.' });
 });
 
 router.post('/', (req: Request, res: Response) => {
@@ -168,6 +129,10 @@ router.post('/', (req: Request, res: Response) => {
     }
     if (type !== 'payment_in' && type !== 'payment_out') {
       return res.status(400).json({ error: 'Payment type must be payment_in or payment_out' });
+    }
+    const paymentLock=paymentDateLocked(String(firmId),String(paymentDate).slice(0,10));if(paymentLock)return res.status(423).json({error:`Payments dated on or before ${paymentLock.lockDate} are locked.${paymentLock.note?` Note: ${paymentLock.note}`:''}`});
+    if (String(reference || '').startsWith('POS Payment:') || String(description || '').toLowerCase().includes('pos payment collected before bill creation')) {
+      return res.status(409).json({ error: 'POS payment details cannot be posted before the invoice is saved. Save the POS bill to commit its payment.' });
     }
     const paymentAmount = parseFloat(amount);
     if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
@@ -249,6 +214,8 @@ router.put('/:id', (req: Request, res: Response) => {
   try {
     const now = new Date().toISOString();
     const { partyId, partyName, receiptNumber, paymentDate, reference, description } = req.body;
+    const existing:any=db.prepare('SELECT firmId,paymentDate FROM payments WHERE id=?').get(req.params.id);if(!existing)return res.status(404).json({error:'Payment not found'});
+    const originalLock=paymentDateLocked(String(existing.firmId),String(existing.paymentDate||'').slice(0,10));const targetLock=paymentDateLocked(String(existing.firmId),String(paymentDate||existing.paymentDate).slice(0,10));const locked=originalLock||targetLock;if(locked)return res.status(423).json({error:`This payment is locked through ${locked.lockDate}.`});
     db.prepare('UPDATE payments SET partyId=?, partyName=?, receiptNumber=?, paymentDate=?, reference=?, description=?, updatedAt=? WHERE id=?')
       .run(partyId, partyName, receiptNumber, paymentDate, reference, description, now, req.params.id);
     res.json({ success: true, data: db.prepare('SELECT * FROM payments WHERE id = ?').get(req.params.id) });
@@ -260,6 +227,7 @@ router.delete('/:id', (req: Request, res: Response) => {
     const now = new Date().toISOString();
     const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(req.params.id) as any;
     if (!payment) return res.status(404).json({ error: 'Payment not found' });
+    const lock=paymentDateLocked(String(payment.firmId),String(payment.paymentDate||'').slice(0,10));if(lock)return res.status(423).json({error:`This payment is locked through ${lock.lockDate}.`});
     if (Number(payment.isDeleted || 0) === 1) return res.json({ success: true, message: 'Payment already in recycle bin' });
 
     const run = db.transaction(() => {

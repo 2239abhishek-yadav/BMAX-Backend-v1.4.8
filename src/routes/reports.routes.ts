@@ -1,4 +1,6 @@
 import { Router, Request, Response } from 'express';
+import multer from 'multer';
+import { v4 as uuidv4 } from 'uuid';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import 'jspdf-autotable';
@@ -6,8 +8,11 @@ import { classifyItemMovementRows } from '../lib/item-movement';
 export { classifyItemMovementRows } from '../lib/item-movement';
 import { db } from '../lib/db';
 import { computeGstr1, computeGstr3b, computeGstr2, computeGstReconciliation, computeGstr9, computeGstr4, computeCompositionReturns } from '../lib/gst';
+import { validateGstPortalJson } from '../lib/gst-schema-validator';
+import { calculateGstRule42, calculateGstRule43 } from '../lib/gst-calculation';
 
 const router = Router();
+const gst2bUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
 // Canonical item-movement classifier. This is lifecycle/velocity based, not a
 // percentage split. Dashboard counts, drill-down and exports all call this
@@ -1076,7 +1081,175 @@ function genericReport(firmId:string, reportId:string, q:any) {
   }
 }
 
-router.get('/catalog', (req:Request,res:Response)=>{try{const {firmId}=req.query;if(!firmId)return res.status(400).json({error:'firmId required'});res.json({success:true,data:{parties:db.prepare(`SELECT id,name,type FROM parties WHERE firmId=? AND isActive=1 ORDER BY name`).all(firmId),items:db.prepare(`SELECT id,name,categoryId FROM items WHERE firmId=? AND isActive=1 ORDER BY name`).all(firmId),categories:db.prepare(`SELECT id,name FROM categories WHERE firmId=? ORDER BY name`).all(firmId)}})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+router.get('/catalog', (req:Request,res:Response)=>{try{
+  const firmId=String(req.query.firmId||'').trim();
+  if(!firmId)return res.status(400).json({error:'firmId required'});
+  const data:any={};
+  if(String(req.query.includeParties??'1')!=='0') data.parties=db.prepare(`SELECT id,name,type FROM parties WHERE firmId=? AND isActive=1 ORDER BY name LIMIT 2000`).all(firmId);
+  if(String(req.query.includeCategories??'1')!=='0') data.categories=db.prepare(`SELECT id,name FROM categories WHERE firmId=? ORDER BY name LIMIT 1000`).all(firmId);
+  if(String(req.query.includeItems??'1')!=='0'){
+    const search=String(req.query.itemSearch||'').trim().slice(0,100);
+    const limit=Math.max(1,Math.min(100,Number(req.query.itemLimit)||100));
+    data.items=search
+      ? db.prepare(`SELECT id,name,categoryId FROM items WHERE firmId=? AND isActive=1 AND name LIKE ? ORDER BY name LIMIT ?`).all(firmId,`%${search}%`,limit)
+      : db.prepare(`SELECT id,name,categoryId FROM items WHERE firmId=? AND isActive=1 ORDER BY name LIMIT ?`).all(firmId,limit);
+  }
+  res.json({success:true,data});
+}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+
+// Import GST portal GSTR-2B Excel/CSV rows. Existing rows for the selected tax period
+// are replaced atomically only after the uploaded sheet has been validated.
+router.post('/gstr2b/import', gst2bUpload.single('file'), (req: Request, res: Response) => {
+  try {
+    const firmId = String(req.body?.firmId || '').trim();
+    const taxPeriod = String(req.body?.taxPeriod || '').trim();
+    if (!firmId || !taxPeriod) return res.status(400).json({ error: 'firmId and taxPeriod are required' });
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(taxPeriod)) return res.status(400).json({ error: 'taxPeriod must use YYYY-MM format' });
+    if (!req.file) return res.status(400).json({ error: 'GSTR-2B Excel/CSV file is required' });
+    const firm = db.prepare('SELECT id FROM firms WHERE id=?').get(firmId);
+    if (!firm) return res.status(404).json({ error: 'Firm not found' });
+    const wb = XLSX.read(req.file.buffer, { type: 'buffer', cellDates: true, raw: false });
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    if (!sheet) return res.status(400).json({ error: 'Uploaded file has no worksheet' });
+    const rawRows = XLSX.utils.sheet_to_json(sheet, { defval: '' }) as any[];
+    const norm = (v: any) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const pick = (r: any, names: string[]) => {
+      const keys = Object.keys(r); const wanted = new Set(names.map(norm));
+      const key = keys.find(k => wanted.has(norm(k))); return key ? r[key] : '';
+    };
+    const number = (v: any) => { const n = Number(String(v ?? 0).replace(/[,₹]/g, '').trim() || 0); return Number.isFinite(n) ? n : NaN; };
+    const date = (v: any) => {
+      if (v instanceof Date && !Number.isNaN(v.getTime())) return v.toISOString().slice(0,10);
+      const raw = String(v ?? '').trim();
+      if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0,10);
+      const m = raw.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+      return m ? `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}` : '';
+    };
+    const rows = rawRows.map((r: any, i: number) => {
+      const supplierGstin = String(pick(r, ['GSTIN of supplier','Supplier GSTIN','GSTIN','GSTIN/UIN of Supplier'])).trim().toUpperCase();
+      const invoiceNumber = String(pick(r, ['Invoice number','Invoice No','Document Number','Note Number','Note/Refund Voucher Number'])).trim();
+      const rawDocType = String(pick(r,['Document Type','Note Type','Type','Supply Type'])||'invoice').toLowerCase();
+      const documentType = /credit/.test(rawDocType)?'credit_note':(/debit/.test(rawDocType)?'debit_note':'invoice');
+      const originalInvoiceNumber = String(pick(r,['Original Invoice Number','Original Invoice No','Original Document Number'])||'').trim();
+      const invoiceDate = date(pick(r, ['Invoice date','Invoice Date','Document Date','Note Date']));
+      const taxableRaw = pick(r, ['Taxable Value','Taxable Amount']);
+      const igstRaw = pick(r, ['Integrated Tax','IGST','Integrated Tax Amount']);
+      const cgstRaw = pick(r, ['Central Tax','CGST','Central Tax Amount']);
+      const sgstRaw = pick(r, ['State/UT Tax','State Tax','SGST','UT Tax','State/UT Tax Amount']);
+      const cessRaw = pick(r, ['Cess','Cess Amount']);
+      const invoiceRaw = pick(r, ['Invoice Value','Total Invoice Value','Document Value']);
+      const taxableValue = number(taxableRaw); const igst = number(igstRaw); const cgst = number(cgstRaw);
+      const sgst = number(sgstRaw); const cess = number(cessRaw); const invoiceValue = number(invoiceRaw);
+      const errors: string[] = [];
+      if (!supplierGstin) errors.push('Supplier GSTIN missing');
+      if (!invoiceNumber) errors.push('Invoice number missing');
+      if (!invoiceDate) errors.push('Invoice date missing or invalid');
+      if (String(taxableRaw ?? '').trim()==='' || !Number.isFinite(taxableValue)) errors.push('Taxable value is required and must be numeric');
+      if (![igstRaw,cgstRaw,sgstRaw,cessRaw].every(v=>String(v ?? '').trim()==='' || Number.isFinite(number(v)))) errors.push('Tax amounts must be numeric');
+      if (String(invoiceRaw ?? '').trim()==='' || !Number.isFinite(invoiceValue)) errors.push('Invoice value is required and must be numeric');
+      return { row: i+2, supplierGstin, documentType, originalInvoiceNumber, supplierName: String(pick(r,['Trade/Legal name','Supplier Name','Trade Name','Legal Name'])||''), invoiceNumber, invoiceDate, taxableValue, igst, cgst, sgst, cess, invoiceValue, errors };
+    }).filter((r: any) => r.supplierGstin || r.invoiceNumber || r.invoiceDate || r.taxableValue || r.igst || r.cgst || r.sgst);
+    const invalid = rows.filter((r: any) => r.errors.length);
+    if (!rows.length) return res.status(400).json({ error: 'No invoice rows found in the first worksheet' });
+    if (invalid.length) return res.status(422).json({ error: 'GSTR-2B file contains invalid rows; no data was imported', invalidRows: invalid.slice(0,100), totalInvalid: invalid.length, totalRows: rows.length });
+    const now = new Date().toISOString();
+    const tx = db.transaction(() => {
+      const prior = db.prepare('SELECT * FROM gst_2b_entries WHERE firmId=? AND taxPeriod=?').all(firmId,taxPeriod) as any[];
+      if (prior.length) db.prepare('INSERT INTO gst_import_history (id,firmId,source,taxPeriod,sourceFile,importedAt,rowCount,snapshotJson) VALUES (?,?,?,?,?,?,?,?)').run(uuidv4(),firmId,'2B',taxPeriod,prior[0]?.sourceFile||null,now,prior.length,JSON.stringify(prior));
+      db.prepare('DELETE FROM gst_2b_entries WHERE firmId=? AND taxPeriod=?').run(firmId, taxPeriod);
+      const ins = db.prepare(`INSERT INTO gst_2b_entries (id,firmId,taxPeriod,supplierGstin,supplierName,invoiceNumber,invoiceDate,taxableValue,igst,cgst,sgst,cess,invoiceValue,documentType,originalInvoiceNumber,sourceFile,importedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      for (const r of rows) ins.run(uuidv4(),firmId,taxPeriod,r.supplierGstin,r.supplierName,r.invoiceNumber,r.invoiceDate,r.taxableValue,r.igst,r.cgst,r.sgst,r.cess,r.invoiceValue,r.documentType,r.originalInvoiceNumber||null,req.file!.originalname,now);
+    });
+    tx();
+    res.json({ success: true, imported: rows.length, taxPeriod, message: 'GSTR-2B rows imported. Reconciliation is available for this period.' });
+  } catch (err: any) { res.status(400).json({ error: `Unable to import GSTR-2B file: ${err?.message || 'Invalid file'}` }); }
+});
+
+// GSTR-2A has its own independent data store and reconciliation source.
+router.post('/gstr2a/import', gst2bUpload.single('file'), (req: Request, res: Response) => {
+  try {
+    const firmId = String(req.body?.firmId || '').trim();
+    const taxPeriod = String(req.body?.taxPeriod || '').trim();
+    if (!firmId || !taxPeriod) return res.status(400).json({ error: 'firmId and taxPeriod are required' });
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(taxPeriod)) return res.status(400).json({ error: 'taxPeriod must use YYYY-MM format' });
+    if (!req.file) return res.status(400).json({ error: 'GSTR-2A Excel/CSV file is required' });
+    const firm = db.prepare('SELECT id FROM firms WHERE id=?').get(firmId);
+    if (!firm) return res.status(404).json({ error: 'Firm not found' });
+    const wb = XLSX.read(req.file.buffer, { type: 'buffer', cellDates: true, raw: false });
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    if (!sheet) return res.status(400).json({ error: 'Uploaded file has no worksheet' });
+    const rawRows = XLSX.utils.sheet_to_json(sheet, { defval: '' }) as any[];
+    const norm = (v: any) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const pick = (r: any, names: string[]) => {
+      const keys = Object.keys(r); const wanted = new Set(names.map(norm));
+      const key = keys.find(k => wanted.has(norm(k))); return key ? r[key] : '';
+    };
+    const number = (v: any) => { const n = Number(String(v ?? 0).replace(/[,₹]/g, '').trim() || 0); return Number.isFinite(n) ? n : NaN; };
+    const date = (v: any) => {
+      if (v instanceof Date && !Number.isNaN(v.getTime())) return v.toISOString().slice(0,10);
+      const raw = String(v ?? '').trim();
+      if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0,10);
+      const m = raw.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+      return m ? `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}` : '';
+    };
+    const rows = rawRows.map((r: any, i: number) => {
+      const supplierGstin = String(pick(r, ['GSTIN of supplier','Supplier GSTIN','GSTIN','GSTIN/UIN of Supplier'])).trim().toUpperCase();
+      const invoiceNumber = String(pick(r, ['Invoice number','Invoice No','Document Number','Note Number','Note/Refund Voucher Number'])).trim();
+      const rawDocType = String(pick(r,['Document Type','Note Type','Type','Supply Type'])||'invoice').toLowerCase();
+      const documentType = /credit/.test(rawDocType)?'credit_note':(/debit/.test(rawDocType)?'debit_note':'invoice');
+      const originalInvoiceNumber = String(pick(r,['Original Invoice Number','Original Invoice No','Original Document Number'])||'').trim();
+      const invoiceDate = date(pick(r, ['Invoice date','Invoice Date','Document Date','Note Date']));
+      const taxableRaw = pick(r, ['Taxable Value','Taxable Amount']);
+      const igstRaw = pick(r, ['Integrated Tax','IGST','Integrated Tax Amount']);
+      const cgstRaw = pick(r, ['Central Tax','CGST','Central Tax Amount']);
+      const sgstRaw = pick(r, ['State/UT Tax','State Tax','SGST','UT Tax','State/UT Tax Amount']);
+      const cessRaw = pick(r, ['Cess','Cess Amount']);
+      const invoiceRaw = pick(r, ['Invoice Value','Total Invoice Value','Document Value']);
+      const taxableValue = number(taxableRaw); const igst = number(igstRaw); const cgst = number(cgstRaw);
+      const sgst = number(sgstRaw); const cess = number(cessRaw); const invoiceValue = number(invoiceRaw);
+      const errors: string[] = [];
+      if (!supplierGstin) errors.push('Supplier GSTIN missing');
+      if (!invoiceNumber) errors.push('Invoice number missing');
+      if (!invoiceDate) errors.push('Invoice date missing or invalid');
+      if (String(taxableRaw ?? '').trim()==='' || !Number.isFinite(taxableValue)) errors.push('Taxable value is required and must be numeric');
+      if (![igstRaw,cgstRaw,sgstRaw,cessRaw].every(v=>String(v ?? '').trim()==='' || Number.isFinite(number(v)))) errors.push('Tax amounts must be numeric');
+      if (String(invoiceRaw ?? '').trim()==='' || !Number.isFinite(invoiceValue)) errors.push('Invoice value is required and must be numeric');
+      return { row: i+2, supplierGstin, documentType, originalInvoiceNumber, supplierName: String(pick(r,['Trade/Legal name','Supplier Name','Trade Name','Legal Name'])||''), invoiceNumber, invoiceDate, taxableValue, igst, cgst, sgst, cess, invoiceValue, errors };
+    }).filter((r: any) => r.supplierGstin || r.invoiceNumber || r.invoiceDate || r.taxableValue || r.igst || r.cgst || r.sgst);
+    const invalid = rows.filter((r: any) => r.errors.length);
+    if (!rows.length) return res.status(400).json({ error: 'No invoice rows found in the first worksheet' });
+    if (invalid.length) return res.status(422).json({ error: 'GSTR-2A file contains invalid rows; no data was imported', invalidRows: invalid.slice(0,100), totalInvalid: invalid.length, totalRows: rows.length });
+    const now = new Date().toISOString();
+    const tx = db.transaction(() => {
+      const prior = db.prepare('SELECT * FROM gst_2a_entries WHERE firmId=? AND taxPeriod=?').all(firmId,taxPeriod) as any[];
+      if (prior.length) db.prepare('INSERT INTO gst_import_history (id,firmId,source,taxPeriod,sourceFile,importedAt,rowCount,snapshotJson) VALUES (?,?,?,?,?,?,?,?)').run(uuidv4(),firmId,'2A',taxPeriod,prior[0]?.sourceFile||null,now,prior.length,JSON.stringify(prior));
+      db.prepare('DELETE FROM gst_2a_entries WHERE firmId=? AND taxPeriod=?').run(firmId, taxPeriod);
+      const ins = db.prepare(`INSERT INTO gst_2a_entries (id,firmId,taxPeriod,supplierGstin,supplierName,invoiceNumber,invoiceDate,taxableValue,igst,cgst,sgst,cess,invoiceValue,documentType,originalInvoiceNumber,sourceFile,importedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      for (const r of rows) ins.run(uuidv4(),firmId,taxPeriod,r.supplierGstin,r.supplierName,r.invoiceNumber,r.invoiceDate,r.taxableValue,r.igst,r.cgst,r.sgst,r.cess,r.invoiceValue,r.documentType,r.originalInvoiceNumber||null,req.file!.originalname,now);
+    });
+    tx();
+    res.json({ success: true, imported: rows.length, taxPeriod, message: 'GSTR-2A rows imported. Reconciliation is available for this period.' });
+  } catch (err: any) { res.status(400).json({ error: `Unable to import GSTR-2A file: ${err?.message || 'Invalid file'}` }); }
+});
+
+
+// Reason-coded ITC reversal/reclaim ledger. No automatic reversal is guessed from invoices.
+router.get('/itc-adjustments', (req:Request,res:Response)=>{try{const firmId=String(req.query.firmId||'');const startDate=String(req.query.startDate||'0000-01-01');const endDate=String(req.query.endDate||'9999-12-31');if(!firmId)return res.status(400).json({error:'firmId required'});res.json({success:true,data:db.prepare('SELECT * FROM gst_itc_adjustments WHERE firmId=? AND adjustmentDate BETWEEN ? AND ? ORDER BY adjustmentDate,createdAt').all(firmId,startDate,endDate)});}catch(err:any){res.status(500).json({error:'Unable to load ITC adjustments'});}});
+router.post('/itc-adjustments', (req:Request,res:Response)=>{try{const b=req.body||{};const firmId=String(b.firmId||'');const adjustmentDate=String(b.adjustmentDate||'');const adjustmentType=String(b.adjustmentType||'');const reasonCode=String(b.reasonCode||'').trim();const heads=['igst','cgst','sgst','cess'];const amounts=heads.map(h=>Number(b[h]||0));if(!firmId||!/^\d{4}-\d{2}-\d{2}$/.test(adjustmentDate)||!['reversal','reclaim'].includes(adjustmentType)||!reasonCode||amounts.some(v=>!Number.isFinite(v)||v<0)||!amounts.some(v=>v>0))return res.status(400).json({error:'Valid firm, date, reversal/reclaim type, reason code and positive tax-head amount are required'});const id=uuidv4();db.prepare('INSERT INTO gst_itc_adjustments (id,firmId,adjustmentDate,adjustmentType,reasonCode,description,igst,cgst,sgst,cess,referenceNumber,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run(id,firmId,adjustmentDate,adjustmentType,reasonCode,String(b.description||''),...amounts,String(b.referenceNumber||''),new Date().toISOString());res.status(201).json({success:true,data:db.prepare('SELECT * FROM gst_itc_adjustments WHERE id=?').get(id)});}catch(err:any){res.status(500).json({error:'Unable to save ITC adjustment'});}});
+router.delete('/itc-adjustments/:id', (req:Request,res:Response)=>{try{const result=db.prepare('DELETE FROM gst_itc_adjustments WHERE id=?').run(req.params.id);if(!result.changes)return res.status(404).json({error:'ITC adjustment not found'});res.json({success:true});}catch(err:any){res.status(500).json({error:'Unable to delete ITC adjustment'});}});
+
+// Rule 42/43 calculators. Inputs must be prepared from documented invoice classifications and turnover; the API never guesses eligibility.
+router.post('/itc-rule-calculation', (req:Request,res:Response)=>{try{const b=req.body||{};const rule=String(b.rule||'');const heads=(v:any)=>({igst:Number(v?.igst||0),cgst:Number(v?.cgst||0),sgst:Number(v?.sgst||0),cess:Number(v?.cess||0)});const common=heads(b.commonCredit||b.commonCapitalGoodsItc);const exemptTurnover=Number(b.exemptTurnover);const totalTurnover=Number(b.totalTurnover);if(!['42','43'].includes(rule)||!Number.isFinite(exemptTurnover)||!Number.isFinite(totalTurnover)||exemptTurnover<0||totalTurnover<=0||exemptTurnover>totalTurnover||Object.values(common).some(v=>!Number.isFinite(v)||v<0))return res.status(400).json({error:'Provide Rule 42 or 43, non-negative tax-head common ITC and valid exempt/total turnover (total must be positive and exempt cannot exceed total).'});const result=rule==='42'?calculateGstRule42({commonCreditAfterExclusiveAttribution:common,exemptTurnover,totalTurnover,nonBusinessUsePercent:Number(b.nonBusinessUsePercent||0)}):calculateGstRule43({commonCapitalGoodsItc:common,exemptTurnover,totalTurnover,usefulLifeMonths:Number(b.usefulLifeMonths||60)});res.json({success:true,rule:`Rule ${rule}`,result,disclaimer:'Working calculation only. Confirm exclusive attribution, blocked-credit exclusions, turnover definitions, reversals/reclaims and current statutory instructions before posting or filing.'});}catch(err:any){res.status(400).json({error:'Unable to calculate ITC reversal inputs'});}});
+
+// Validate a return payload against the exact JSON Schema downloaded from the GSTN API portal.
+// The official schema/version is supplied by the operator; B-MAX does not guess or pin an outdated schema.
+router.post('/gst-portal-schema/validate', (req:Request,res:Response)=>{try{const {schema,payload,returnType,schemaVersion}=req.body||{};if(!schema||payload===undefined)return res.status(400).json({error:'schema and payload are required'});const result=validateGstPortalJson(schema,payload);res.json({success:true,returnType:returnType||'unspecified',schemaVersion:schemaVersion||'operator-supplied',...result,disclaimer:'Validation covers the supported structural JSON Schema keywords only. Use the current GSTN-published schema and portal validation before filing.'});}catch(err:any){res.status(400).json({error:'Invalid schema or payload',details:String(err?.message||err)});}});
+
+// Effective-dated Composition rate configuration. B-MAX deliberately does not
+// assume a universal 1% rate; the user must record the applicable notified rate.
+router.get('/composition-rates', (req:Request,res:Response)=>{try{const firmId=String(req.query.firmId||'');if(!firmId)return res.status(400).json({error:'firmId required'});const rows=db.prepare('SELECT * FROM gst_composition_rates WHERE firmId=? ORDER BY effectiveFrom DESC').all(firmId);res.json({success:true,data:rows});}catch(err:any){res.status(500).json({error:'Unable to load composition rates'});}});
+router.post('/composition-rates', (req:Request,res:Response)=>{try{const b=req.body||{};const firmId=String(b.firmId||'');const taxpayerCategory=String(b.taxpayerCategory||'').trim();const supplyType=String(b.supplyType||'outward').trim();const rate=Number(b.rate);const effectiveFrom=String(b.effectiveFrom||'');const effectiveTo=b.effectiveTo?String(b.effectiveTo):null;const sourceReference=String(b.sourceReference||'').trim();if(!firmId||!taxpayerCategory||!effectiveFrom||!Number.isFinite(rate)||rate<0||rate>100||supplyType!=='outward')return res.status(400).json({error:'firmId, taxpayerCategory, valid rate (0-100), effectiveFrom and outward supplyType are required'});if(effectiveTo&&effectiveTo<effectiveFrom)return res.status(400).json({error:'effectiveTo cannot be before effectiveFrom'});const id=uuidv4();db.prepare('INSERT INTO gst_composition_rates (id,firmId,taxpayerCategory,supplyType,rate,effectiveFrom,effectiveTo,sourceReference,createdAt) VALUES (?,?,?,?,?,?,?,?,?)').run(id,firmId,taxpayerCategory,supplyType,rate,effectiveFrom,effectiveTo,sourceReference||null,new Date().toISOString());res.status(201).json({success:true,data:db.prepare('SELECT * FROM gst_composition_rates WHERE id=?').get(id)});}catch(err:any){res.status(500).json({error:'Unable to save composition rate'});}});
+router.delete('/composition-rates/:id', (req:Request,res:Response)=>{try{const result=db.prepare('DELETE FROM gst_composition_rates WHERE id=?').run(req.params.id);if(!result.changes)return res.status(404).json({error:'Composition rate not found'});res.json({success:true});}catch(err:any){res.status(500).json({error:'Unable to delete composition rate'});}});
 
 router.get('/all/:reportId', (req:Request,res:Response)=>{try{const {firmId,...q}=req.query as any;if(!firmId)return res.status(400).json({error:'firmId required'});const reportId=String(req.params.reportId);if(!REPORT_LABELS[reportId] && !['gstr1','gstr2','gstr2a_recon','gstr2b_recon','gstr3b','gstr9','gstr4','cmp08','gst_register','gst_internal'].includes(reportId))return res.status(404).json({error:'Unknown report'});let data:any;if(reportId==='gstr1')data=computeGstr1(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr2')data=computeGstr2(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr2a_recon')data=computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2A');else if(reportId==='gstr2b_recon')data=computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2B');else if(reportId==='gstr3b')data=computeGstr3b(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr9')data=computeGstr9(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr4')data=computeGstr4(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='cmp08')data=computeCompositionReturns(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gst_register')data=db.prepare(`SELECT d.documentDate,d.documentNumber,d.documentType,d.partyName,p.gstin partyGstin,d.subtotal,d.taxAmount,d.total,d.status FROM documents d LEFT JOIN parties p ON p.id=d.partyId WHERE d.firmId=? AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ${q.partyId?'AND d.partyId=?':''} ORDER BY d.documentDate,d.documentNumber`).all(firmId,q.startDate,q.endDate,...(q.partyId?[q.partyId]:[]));else if(reportId==='gst_internal')data=db.prepare(`SELECT documentType,COUNT(*) count,COALESCE(SUM(subtotal),0) taxableValue,COALESCE(SUM(taxAmount),0) totalTax,COALESCE(SUM(total),0) totalValue FROM documents WHERE firmId=? AND isDeleted=0 AND status NOT IN ('hold','draft','cancelled') AND documentDate BETWEEN ? AND ? GROUP BY documentType`).all(firmId,q.startDate,q.endDate);else data=genericReport(String(firmId),reportId,q);res.json({success:true,reportId,title:REPORT_LABELS[reportId]||reportId,data:Array.isArray(data)?data:[data]});}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
 
@@ -1126,11 +1299,39 @@ router.get('/gstr1/export', (req: Request, res: Response) => {
     if (!firmId || !startDate || !endDate) return res.status(400).json({ error: 'firmId, startDate and endDate required' });
     const data = computeGstr1(String(firmId), String(startDate), String(endDate));
     const filenameBase = `GSTR1_${startDate}_to_${endDate}`;
+    // GST exports contain business-facing columns only. Internal document IDs and
+    // nested classifier/debug objects must never leak into Excel cells.
+    const publicRows = (rows:any[], keys:string[]) => (rows||[]).map((row:any)=>Object.fromEntries(keys.map(key=>[key,Array.isArray(row?.[key])?row[key].join('; '):(row?.[key]??'')])));
 
     if (format === 'json') {
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Content-Disposition', `attachment; filename="${filenameBase}.json"`);
       return res.send(JSON.stringify(data, null, 2));
+    }
+    if (format === 'pdf') {
+      const doc:any = new jsPDF({orientation:'landscape'});
+      doc.setFontSize(15); doc.text('GSTR-1 Return Working Report',14,14);
+      doc.setFontSize(8); doc.text(`${data.firm.name||''}  |  GSTIN: ${data.firm.gstin||'—'}  |  Period: ${data.period.startDate} to ${data.period.endDate}`,14,20);
+      doc.autoTable({head:[['Particulars','Value']],body:Object.entries(data.summary||{}).map(([k,v])=>[k.replace(/([A-Z])/g,' $1'),String(v??'')]),startY:25,styles:{fontSize:7,cellPadding:2}});
+      let y=(doc as any).lastAutoTable?.finalY+7||40;
+      const addPdfSection=(title:string,rows:any[],keys:string[])=>{
+        if(y>175){doc.addPage();y=16;}
+        doc.setFontSize(9);doc.text(title,14,y);y+=3;
+        const safe=publicRows(rows,keys);
+        doc.autoTable({head:[keys.map(k=>k.replace(/([A-Z])/g,' $1'))],body:safe.map((r:any)=>keys.map(k=>String(r[k]??''))),startY:y,margin:{left:14,right:14},styles:{fontSize:6,cellPadding:1.3,overflow:'linebreak'},headStyles:{fontSize:6}});
+        y=(doc as any).lastAutoTable?.finalY+7||y+10;
+      };
+      addPdfSection('B2B Invoices (Table 4A)',data.b2b,['documentNumber','documentDate','partyName','partyGstin','placeOfSupply','taxableValue','igst','cgst','sgst','invoiceValue']);
+      addPdfSection('B2C Large (Table 5)',data.b2cLarge,['documentNumber','documentDate','partyName','placeOfSupply','taxableValue','igst','cgst','sgst','invoiceValue']);
+      addPdfSection('B2C Small (Table 7)',data.b2cSmall,['placeOfSupply','taxRate','taxableValue','igst','cgst','sgst']);
+      addPdfSection('Exports (Table 6A)',data.exports||[],['documentNumber','documentDate','partyName','partyGstin','taxableValue','igst','invoiceValue','lutBondNumber','lutBondDate']);
+      addPdfSection('SEZ Supplies (Table 6B)',data.sez||[],['documentNumber','documentDate','partyName','partyGstin','taxableValue','igst','invoiceValue','lutBondNumber','lutBondDate']);
+      addPdfSection('Credit Notes (Table 9B)',data.creditNotes,['documentNumber','documentDate','partyName','partyGstin','taxableValue','igst','cgst','sgst','invoiceValue']);
+      addPdfSection('Nil Rated / Exempt / Non-GST (Table 8)',data.nilRatedSupplies||[],['gstTreatment','taxableValue','invoiceCount']);
+      addPdfSection('HSN Summary (Table 12)',data.hsnSummary,['hsnCode','description','unit','quantity','taxRate','taxableValue','igst','cgst','sgst','totalValue']);
+      addPdfSection('Documents Issued (Table 13)',data.documentSummary||[],['documentType','count']);
+      addPdfSection('Review Required',data.reviewRequired||[],['documentNumber','documentDate','partyName','partyGstin','taxableValue','reviewReasons']);
+      const pdf=Buffer.from(doc.output('arraybuffer'));res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="${filenameBase}.pdf"`);return res.send(pdf);
     }
 
     const wb = XLSX.utils.book_new();
@@ -1148,17 +1349,67 @@ router.get('/gstr1/export', (req: Request, res: Response) => {
       { Field: 'Credit Note Tax', Value: data.summary.creditNoteTax },
     ];
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'Summary');
-    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(data.b2b, 'No B2B invoices in this period.'), 'B2B (4A)');
-    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(data.b2cLarge, 'No B2C Large invoices in this period.'), 'B2C Large (5)');
-    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(data.b2cSmall, 'No B2C Small supplies in this period.'), 'B2C Small (7)');
-    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(data.creditNotes, 'No credit notes in this period.'), 'Credit Notes (9B)');
-    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(data.hsnSummary, 'No items in this period.'), 'HSN Summary (12)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.b2b, ['documentNumber','documentDate','partyName','partyGstin','placeOfSupply','taxableValue','igst','cgst','sgst','cess','invoiceValue']), 'No B2B invoices in this period.'), 'B2B (4A)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.b2cLarge, ['documentNumber','documentDate','partyName','partyGstin','placeOfSupply','taxableValue','igst','cgst','sgst','cess','invoiceValue']), 'No B2C Large invoices in this period.'), 'B2C Large (5)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.b2cSmall, ['placeOfSupply','taxRate','taxableValue','igst','cgst','sgst','cess']), 'No B2C Small supplies in this period.'), 'B2C Small (7)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.exports || [], ['documentNumber','documentDate','partyName','partyGstin','placeOfSupply','taxableValue','igst','cgst','sgst','cess','invoiceValue','lutBondNumber','lutBondDate']), 'No export invoices in this period.'), 'Exports (6A)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.sez || [], ['documentNumber','documentDate','partyName','partyGstin','placeOfSupply','taxableValue','igst','cgst','sgst','cess','invoiceValue','lutBondNumber','lutBondDate']), 'No SEZ supplies in this period.'), 'SEZ (6B)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.creditNotes, ['documentNumber','documentDate','partyName','partyGstin','placeOfSupply','taxableValue','igst','cgst','sgst','cess','invoiceValue']), 'No credit notes in this period.'), 'Credit Notes (9B)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.nilRatedSupplies || [], ['gstTreatment','taxableValue','invoiceCount']), 'No nil-rated, exempt or non-GST supplies.'), 'Nil Exempt NonGST (8)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.hsnSummary, ['hsnCode','description','unit','quantity','taxRate','gstTreatment','taxableValue','igst','cgst','sgst','cess','totalValue']), 'No items in this period.'), 'HSN Summary (12)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.documentSummary || [], ['documentType','count']), 'No document summary available.'), 'Documents Issued (13)');
+    XLSX.utils.book_append_sheet(wb, sheetOrPlaceholder(publicRows(data.reviewRequired || [], ['documentNumber','documentDate','partyName','partyGstin','placeOfSupply','taxableValue','igst','cgst','sgst','invoiceValue','reviewReasons']), 'No transactions are flagged for review.'), 'Review Required');
 
     const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filenameBase}.xlsx"`);
     res.send(buf);
   } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+});
+
+// Dedicated GSTR-2A / 2B reconciliation export. Keep books and portal values in
+// separate columns/sheets; never serialize nested JSON objects into spreadsheet cells.
+router.get('/gstr-reconciliation/:source/export', (req: Request, res: Response) => {
+  try {
+    const firmId=String(req.query.firmId||'').trim();
+    const startDate=String(req.query.startDate||'').trim();
+    const endDate=String(req.query.endDate||'').trim();
+    const source=String(req.params.source||'').toUpperCase();
+    const format=String(req.query.format||'xlsx').toLowerCase();
+    if(!firmId||!startDate||!endDate) return res.status(400).json({error:'firmId, startDate and endDate required'});
+    if(!['2A','2B'].includes(source)) return res.status(400).json({error:'source must be 2A or 2B'});
+    const data=computeGstReconciliation(firmId,startDate,endDate,source as '2A'|'2B');
+    const base=`GSTR${source}_Reconciliation_${startDate}_to_${endDate}`;
+    const portalTax=(r:any)=>Number(r?.gstrPortal?.igst||0)+Number(r?.gstrPortal?.cgst||0)+Number(r?.gstrPortal?.sgst||0)+Number(r?.gstrPortal?.cess||0);
+    const matched=(data.matched||[]).map((r:any)=>({Supplier:r.supplier||'',SupplierGSTIN:r.supplierGstin||'',BookInvoice:r.documentNumber||'',InvoiceDate:r.documentDate||'',BookTaxableValue:Number(r.taxableValue||0),PortalTaxableValue:Number(r.gstrPortal?.taxableValue||0),BookTax:Number(r.tax||0),PortalTax:portalTax(r),BookInvoiceValue:Number(r.invoiceValue||0),PortalInvoiceValue:Number(r.gstrPortal?.invoiceValue||0),Status:r.matchStatus||'Matched'}));
+    const mismatched=(data.mismatched||[]).map((r:any)=>({Supplier:r.supplier||'',SupplierGSTIN:r.supplierGstin||'',BookInvoice:r.documentNumber||'',InvoiceDate:r.documentDate||'',BookTaxableValue:Number(r.taxableValue||0),PortalTaxableValue:Number(r.gstrPortal?.taxableValue||0),BookTax:Number(r.tax||0),PortalTax:portalTax(r),BookInvoiceValue:Number(r.invoiceValue||0),PortalInvoiceValue:Number(r.gstrPortal?.invoiceValue||0),Difference:r.differenceReason||''}));
+    const booksOnly=(data.booksOnly||[]).map((r:any)=>({Supplier:r.supplier||'',SupplierGSTIN:r.supplierGstin||'',InvoiceNumber:r.documentNumber||'',InvoiceDate:r.documentDate||'',TaxableValue:Number(r.taxableValue||0),Tax:Number(r.tax||0),InvoiceValue:Number(r.invoiceValue||0),Status:r.matchStatus||'Books only',Reason:r.differenceReason||''}));
+    const portalOnly=(data.portalOnly||[]).map((r:any)=>({Supplier:r.supplier||'',SupplierGSTIN:r.supplierGstin||'',InvoiceNumber:r.documentNumber||'',InvoiceDate:r.documentDate||'',TaxableValue:Number(r.taxableValue||0),IGST:0,CGST:0,SGST:0,Tax:Number(r.tax||0),InvoiceValue:Number(r.invoiceValue||0),Status:r.matchStatus||'Portal only',Reason:r.differenceReason||''}));
+    const summaryRows=[
+      {Particular:'Source',Value:`GSTR-${source}`},{Particular:'From date',Value:startDate},{Particular:'To date',Value:endDate},
+      {Particular:'Imported portal invoice count',Value:data.importedPortalCount||0},{Particular:'Book purchase invoice count',Value:data.bookPurchaseCount||0},
+      {Particular:'Matched',Value:data.summary?.matched||0},{Particular:'Mismatched',Value:data.summary?.mismatched||0},
+      {Particular:'Books only',Value:data.summary?.booksOnly||0},{Particular:'Portal only',Value:data.summary?.portalOnly||0},
+      {Particular:'Potential portal tax (review; not automatic ITC)',Value:data.summary?.potentialItcTax||0},{Particular:'Matched portal tax',Value:data.summary?.matchedTax||0},
+      {Particular:'Important',Value:'Reconciliation is a review aid; it does not determine ITC eligibility or file a return.'}
+    ];
+    if(format==='pdf'){
+      const doc:any=new jsPDF({orientation:'landscape'});doc.setFontSize(15);doc.text(`GSTR-${source} Purchase Reconciliation`,14,14);doc.setFontSize(9);doc.text(`${startDate} to ${endDate} | Portal: ${data.importedPortalCount||0} | Books: ${data.bookPurchaseCount||0} | Matched: ${data.summary?.matched||0} | Mismatch: ${data.summary?.mismatched||0}`,14,21);
+      const rows=[...mismatched.map((r:any)=>[r.Supplier,r.SupplierGSTIN,r.BookInvoice,r.InvoiceDate,r.BookTaxableValue,r.PortalTaxableValue,r.BookTax,r.PortalTax,r.Difference]),...booksOnly.map((r:any)=>[r.Supplier,r.SupplierGSTIN,r.InvoiceNumber,r.InvoiceDate,r.TaxableValue,'—',r.Tax,'—',r.Reason]),...portalOnly.map((r:any)=>[r.Supplier,r.SupplierGSTIN,r.InvoiceNumber,r.InvoiceDate,'—',r.TaxableValue,'—',r.Tax,r.Reason])];
+      (doc as any).autoTable({head:[['Supplier','GSTIN','Invoice','Date','Book taxable','Portal taxable','Book tax','Portal tax','Status / reason']],body:rows,startY:27,styles:{fontSize:7,cellPadding:2,overflow:'linebreak'},headStyles:{fontSize:7}});
+      const pdf=Buffer.from(doc.output('arraybuffer'));res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="${base}.pdf"`);return res.send(pdf);
+    }
+    const wb=XLSX.utils.book_new();
+    const add=(name:string,rows:any[],fallback:string)=>XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows.length?rows:[{Note:fallback}]),name);
+    add('Summary',summaryRows,'No summary available');
+    add('Matched',matched,'No matched invoices');add('Mismatched',mismatched,'No mismatched invoices');
+    add('Books Only',booksOnly,'No books-only invoices');add('Portal Only',portalOnly,'No portal-only invoices');
+    add('Purchase Returns',(data.purchaseReturns||[]).map((r:any)=>({ReturnNumber:r.documentNumber,Date:r.documentDate,Supplier:r.supplier,GSTIN:r.supplierGstin,TaxableValue:r.taxableValue,Tax:r.tax,InvoiceValue:r.invoiceValue})),'No purchase returns');
+    add('Portal Notes',(data.portalCreditDebitNotes||[]).map((r:any)=>({NoteType:r.documentType,OriginalInvoice:r.originalInvoiceNumber,NoteNumber:r.documentNumber,Date:r.documentDate,GSTIN:r.supplierGstin,TaxableValue:r.taxableValue,Tax:r.tax,InvoiceValue:r.invoiceValue,Review:r.matchStatus})),'No portal credit/debit notes');
+    add('Import History',(data.importHistory||[]).map((r:any)=>({File:r.sourceFile,ImportedAt:r.importedAt,Rows:r.rowCount})),'No import history');
+    add('Notes',(data.notes||[]).map((note:string)=>({ReviewNote:note})),'No additional notes');
+    const buf=XLSX.write(wb,{type:'buffer',bookType:'xlsx'});res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.setHeader('Content-Disposition',`attachment; filename="${base}.xlsx"`);return res.send(buf);
+  } catch(err:any) { return res.status(500).json({error:'Unable to export GST reconciliation. Please retry.',code:'GST_RECON_EXPORT_FAILED'}); }
 });
 
 // GSTR-3B export — Excel (one sheet, table 3.1 / 4 / 6.1) or JSON (raw computed data)
@@ -1175,24 +1426,52 @@ router.get('/gstr3b/export', (req: Request, res: Response) => {
       return res.send(JSON.stringify(data, null, 2));
     }
 
-    const rows = [
+    const rows:any[] = [
       { Section: 'Firm', Field: 'Name', Value: data.firm.name || '' },
       { Section: 'Firm', Field: 'GSTIN', Value: data.firm.gstin || '' },
-      { Section: 'Firm', Field: 'Period', Value: `${data.period.startDate} to ${data.period.endDate}` },
-      { Section: '3.1 Outward Taxable Supplies', Field: 'Taxable Value', Value: data.outwardSupplies.taxableValue },
-      { Section: '3.1 Outward Taxable Supplies', Field: 'IGST', Value: data.outwardSupplies.igst },
-      { Section: '3.1 Outward Taxable Supplies', Field: 'CGST', Value: data.outwardSupplies.cgst },
-      { Section: '3.1 Outward Taxable Supplies', Field: 'SGST', Value: data.outwardSupplies.sgst },
-      { Section: '4. Eligible ITC', Field: 'Taxable Value', Value: data.itc.taxableValue },
-      { Section: '4. Eligible ITC', Field: 'IGST', Value: data.itc.igst },
-      { Section: '4. Eligible ITC', Field: 'CGST', Value: data.itc.cgst },
-      { Section: '4. Eligible ITC', Field: 'SGST', Value: data.itc.sgst },
-      { Section: '6.1 Net Tax Payable', Field: 'IGST', Value: data.netTaxPayable.igst },
-      { Section: '6.1 Net Tax Payable', Field: 'CGST', Value: data.netTaxPayable.cgst },
-      { Section: '6.1 Net Tax Payable', Field: 'SGST', Value: data.netTaxPayable.sgst },
+      { Section: 'Firm', Field: 'State', Value: data.firm.state || '' },
+      { Section: 'Return Period', Field: 'Period', Value: `${data.period.startDate} to ${data.period.endDate}` },
     ];
+    const addAmountSection=(section:string,amount:any)=>{
+      if(!amount||typeof amount!=='object')return;
+      for(const field of ['taxableValue','igst','cgst','sgst','totalTax','totalValue']) if(amount[field]!==undefined) rows.push({Section:section,Field:field.replace(/([A-Z])/g,' $1').replace(/^./,(x:string)=>x.toUpperCase()),Value:amount[field]});
+    };
+    addAmountSection('3.1(a) Outward Taxable Supplies',data.outwardSupplies);
+    addAmountSection('3.1(b) Zero-Rated Supplies',data.zeroRatedSupplies);
+    addAmountSection('3.1(c) Exempt / Nil-Rated Supplies',data.exemptNilSupplies);
+    addAmountSection('3.1(d) Inward supplies liable to reverse charge',data.reverseChargeLiability);
+    addAmountSection('3.1(e) Non-GST Supplies',data.nonGstSupplies);
+    addAmountSection('4. Provisional ITC — inward supplies / purchase register basis; eligibility review required',data.itc);
+    addAmountSection('4. ITC Before Adjustments — inward supplies / purchase register basis',data.itcBeforeAdjustments);
+    addAmountSection('5.1 Net Tax Payable',data.netTaxPayable);
+    addAmountSection('ITC Reversal',data.itcReversal?.totals);
+    addAmountSection('ITC Reclaim',data.itcReclaim?.totals);
+    addAmountSection('Unutilised ITC',data.unutilisedItc);
+    addAmountSection('RCM Cash Liability',data.rcmCashLiability);
+    const utilisation = data.itcUtilisation || {};
+    for(const [creditHead,uses] of Object.entries(utilisation) as any[]){
+      if(!uses||typeof uses!=='object')continue;
+      for(const [liabilityHead,value] of Object.entries(uses)) rows.push({Section:`ITC Utilisation - ${String(creditHead).toUpperCase()}`,Field:`Against ${String(liabilityHead).toUpperCase()}`,Value:value});
+    }
+    for(const note of (data.notes||[])) rows.push({Section:'Notes',Field:'Review',Value:note});
+    if(format==='pdf'){
+      const doc:any=new jsPDF({orientation:'portrait'});doc.setFontSize(15);doc.text('GSTR-3B Return Working Report',14,14);doc.setFontSize(8);doc.text(`${data.firm.name||''}  |  GSTIN: ${data.firm.gstin||'—'}  |  Period: ${data.period.startDate} to ${data.period.endDate}`,14,20);
+      doc.autoTable({head:[['Return Section','Particulars','Value']],body:rows.map((r:any)=>[String(r.Section||''),String(r.Field||''),String(r.Value??'')]),startY:25,styles:{fontSize:8,cellPadding:2},headStyles:{fontSize:8}});
+      const pdf=Buffer.from(doc.output('arraybuffer'));res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="${filenameBase}.pdf"`);return res.send(pdf);
+    }
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'GSTR-3B');
+    // Keep the complete return working sheet for compatibility, while adding
+    // readable supporting tabs so ITC and outward liability cannot be confused.
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'GSTR-3B Working');
+    const utilisationRows:any[]=[];
+    for(const [creditHead,uses] of Object.entries(data.itcUtilisation||{}) as any[]){
+      if(!uses||typeof uses!=='object')continue;
+      for(const [liabilityHead,value] of Object.entries(uses)) utilisationRows.push({CreditHead:String(creditHead).toUpperCase(),SetOffAgainst:String(liabilityHead).toUpperCase(),Amount:Number(value||0)});
+    }
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(utilisationRows.length?utilisationRows:[{Note:'No ITC utilisation available for this period.'}]), 'ITC Utilisation');
+    const adjustmentRows=[...(data.itcReversal?.reasonWise||[]).map((r:any)=>({Adjustment:'Reversal',...r})),...(data.itcReclaim?.reasonWise||[]).map((r:any)=>({Adjustment:'Reclaim',...r}))].map((r:any)=>({Adjustment:r.Adjustment,Date:r.adjustmentDate,ReasonCode:r.reasonCode,Description:r.description,IGST:r.igst,CGST:r.cgst,SGST:r.sgst,CESS:r.cess,Reference:r.referenceNumber}));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(adjustmentRows.length?adjustmentRows:[{Note:'No reason-coded ITC adjustments recorded for this period.'}]), 'ITC Adjustments');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet((data.notes||[]).map((note:string)=>({PreparationNote:note}))), 'Review Notes');
     const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filenameBase}.xlsx"`);

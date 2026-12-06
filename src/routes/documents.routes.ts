@@ -10,6 +10,10 @@ import { expiryFromLegacyDate, parseExpiryInput, normalizeExpiryMonth, normalize
 import { assertDocumentItemQuantities } from '../lib/quantityPolicy';
 
 const router = Router();
+function findTransactionLock(firmId:string, date:string, scope:string){
+  try{return db.prepare(`SELECT lockDate,lockType,note FROM utility_transaction_locks WHERE firmId=? AND lockDate>=? AND lockType IN ('ALL',?) ORDER BY lockDate ASC LIMIT 1`).get(firmId,date,scope) as any;}catch{return null;}
+}
+function documentLockScope(type:string){const t=String(type||'');if(['sale_invoice','sale_order','sale_return','sale_return_challan','sale_quotation','sale_proforma','delivery_challan'].includes(t))return 'SALES';if(['purchase_invoice','purchase_order','purchase_return','purchase_return_challan','purchase_challan'].includes(t))return 'PURCHASE';return '';}
 
 // Document creation must be all-or-nothing. Previously a late failure (for
 // example while linking a source order/challan or writing its audit record)
@@ -67,6 +71,8 @@ function moveDocumentToRecycleBin(req: Request, res: Response) {
         : db.prepare('SELECT * FROM documents WHERE id=?').get(documentId);
       if (!document) return { status: 404, error: 'Document not found in this company.' };
       const firmId = String(document.firmId || '');
+      const scope=documentLockScope(String(document.documentType||''));
+      if(scope){const lock=findTransactionLock(firmId,String(document.documentDate||'').slice(0,10),scope);if(lock)return {status:423,error:`This ${scope.toLowerCase()} transaction is locked through ${lock.lockDate}.`};}
       if (Number(document.isDeleted || 0) === 1) {
         return { status: 200, success: true, message: 'Document is already in Recycle Bin.' };
       }
@@ -498,6 +504,8 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       firmId, documentType, documentNumber, seriesId, documentDate, documentTime,
       partyId, partyName, partyType, phone, billingAddress, shippingAddress, gstRegistrationId,
       transactionType = 'cash', status = 'active', stateOfSupply,
+      gstSupplyTreatment = null, gstReverseCharge = false, gstClassificationReviewed = false,
+      gstLutBondNumber = null, gstLutBondDate = null, gstPlaceOfSupply = null,
       subtotal = 0, discountAmount = 0, discountPercentage = 0,
       taxAmount = 0, shippingCharges = 0, packagingCharges = 0,
       adjustment = 0, roundOff = 0, total = 0, paidAmount: rawPaidAmount = 0, balanceAmount: rawBalanceAmount = 0,
@@ -521,6 +529,8 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
     if (!firmId || !documentType) {
       return res.status(400).json({ error: 'firmId and documentType are required' });
     }
+    const lockScope=documentLockScope(String(documentType));
+    if(lockScope){const locked=findTransactionLock(String(firmId),String(documentDate||new Date().toISOString().slice(0,10)).slice(0,10),lockScope);if(locked)return res.status(423).json({error:`Transactions dated on or before ${locked.lockDate} are locked for ${lockScope.toLowerCase()} entries.${locked.note?` Note: ${locked.note}`:''}`});}
     const phoneCheck = validateMobile(phone);
     if (!phoneCheck.valid) return res.status(400).json({ error: phoneCheck.error });
     const normalizedPhone = phoneCheck.value || '';
@@ -727,7 +737,10 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
         docNumber = `PI-${String(num).padStart(4, '0')}`;
         db.prepare('UPDATE firms SET proformaNumber = proformaNumber + 1 WHERE id = ?').run(firmId);
       } else {
-        let resolvedSeriesId = multiSeriesEnabled ? seriesId : null;
+        // An explicitly selected POS/document series must be honored even when
+        // the legacy multi-series setting is disabled. Otherwise retain the
+        // existing default-series behavior when multi-series is enabled.
+        let resolvedSeriesId = seriesId || null;
         if (!resolvedSeriesId && multiSeriesEnabled) {
           const defaultSeries = db.prepare(
             'SELECT id FROM series WHERE firmId = ? AND transactionType = ? AND isActive = 1 AND isDefault = 1'
@@ -736,16 +749,36 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
         }
 
         if (resolvedSeriesId) {
-          const generated = generateSeriesNumber(resolvedSeriesId);
+          const selectedSeries:any = db.prepare('SELECT id,firmId,transactionType,isActive FROM series WHERE id=?').get(resolvedSeriesId);
+          if (!selectedSeries || String(selectedSeries.firmId)!==String(firmId) || String(selectedSeries.transactionType)!==String(storedDocumentType) || !selectedSeries.isActive) {
+            return res.status(400).json({error:'Selected invoice series is invalid or inactive for this document type'});
+          }
+          // Skip any legacy/existing document numbers already present in this
+          // firm/type before committing the new invoice. This prevents INV-0001
+          // collisions when a series was created after older invoices existed.
+          let generated:any=null;
+          for(let attempt=0;attempt<100;attempt++){
+            const candidate=generateSeriesNumber(resolvedSeriesId);
+            const used:any=db.prepare('SELECT id FROM documents WHERE firmId=? AND documentType=? AND documentNumber=? AND isDeleted=0 LIMIT 1').get(firmId,storedDocumentType,candidate.documentNumber);
+            if(!used){generated=candidate;break;}
+          }
+          if(!generated) return res.status(409).json({error:'Unable to find an unused number in the selected invoice series. Please review the series counter.'});
           docNumber = generated.documentNumber;
           usedSeriesId = generated.seriesId;
         } else {
           // Legacy fallback — unchanged from the original single-counter behavior.
           const firm = db.prepare('SELECT * FROM firms WHERE id = ?').get(firmId) as any;
           const prefix = firm?.invoicePrefix || 'INV';
-          const num = firm?.invoiceNumber || 1;
-          docNumber = `${prefix}-${String(num).padStart(4, '0')}`;
-          db.prepare('UPDATE firms SET invoiceNumber = invoiceNumber + 1 WHERE id = ?').run(firmId);
+          let num = Math.max(1, Number(firm?.invoiceNumber) || 1);
+          let foundUnused = false;
+          for (let attempt = 0; attempt < 100; attempt++) {
+            const candidate = `${prefix}-${String(num).padStart(4, '0')}`;
+            const used:any = db.prepare('SELECT id FROM documents WHERE firmId=? AND documentType=? AND documentNumber=? AND isDeleted=0 LIMIT 1').get(firmId, storedDocumentType, candidate);
+            num += 1;
+            if (!used) { docNumber = candidate; foundUnused = true; break; }
+          }
+          if (!foundUnused) return res.status(409).json({error:'Unable to find an unused invoice number. Please review the invoice numbering counter.'});
+          db.prepare('UPDATE firms SET invoiceNumber = ? WHERE id = ?').run(num, firmId);
         }
       }
     } else if (seriesId && multiSeriesEnabled && !isPurchaseDocument) {
@@ -829,6 +862,11 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       documentDate, documentTime, partyId: normalizedPartyId, partyName: normalizedPartyName, partyType, phone: normalizedPhone, billingAddress,
       shippingAddress, transactionType: normalizedTransactionType, status, stateOfSupply, subtotal, discountAmount,
       discountPercentage, taxAmount, shippingCharges, packagingCharges, adjustment, roundOff,
+      gstSupplyTreatment: ['taxable','zero_rated','exempt','nil_rated','non_gst','reverse_charge','export','sez_with_payment','sez_without_payment'].includes(String(gstSupplyTreatment)) ? String(gstSupplyTreatment) : null,
+      gstReverseCharge: gstReverseCharge === true || Number(gstReverseCharge) === 1 ? 1 : 0,
+      gstClassificationReviewed: gstClassificationReviewed === true || Number(gstClassificationReviewed) === 1 ? 1 : 0,
+      gstLutBondNumber: String(gstLutBondNumber || '').trim() || null, gstLutBondDate: String(gstLutBondDate || '').trim() || null,
+      gstPlaceOfSupply: String(gstPlaceOfSupply || stateOfSupply || '').trim() || null,
       total, paidAmount, balanceAmount, paymentType, bankId, poNumber, poDate, description, validUntil, paymentTerms, dueDate, referenceDocumentId: referenceDocumentId || null, referenceDocumentNumber: referenceDocumentNumber || null, referenceDocumentDate: referenceDocumentDate || null, sourceDocumentIdsJson: sourceDocumentIdsJson || null,
       aiSourceFileName, aiSourceFilePath, aiImportedAt, ewaybillNo, vehicleNumber,
       transportName, deliveryDate, extraChargesJson, gstPriceMode: ['inclusive','exclusive'].includes(String(gstPriceMode)) ? String(gstPriceMode) : 'exclusive', createdAt: now, updatedAt: now
@@ -1297,6 +1335,7 @@ router.put('/:id' , (req: Request, res: Response) => {
     const {
       documentDate, entryDate, documentTime, partyId, partyName, partyType, phone,
       billingAddress, shippingAddress, gstRegistrationId, transactionType, status, stateOfSupply,
+      gstSupplyTreatment, gstReverseCharge, gstClassificationReviewed, gstLutBondNumber, gstLutBondDate, gstPlaceOfSupply,
       subtotal, discountAmount, discountPercentage, taxAmount,
       shippingCharges, packagingCharges, adjustment, roundOff,
       total, paidAmount, balanceAmount, paymentType, bankId,
@@ -1308,6 +1347,7 @@ router.put('/:id' , (req: Request, res: Response) => {
     const oldItems = db.prepare('SELECT * FROM document_items WHERE documentId = ?').all(req.params.id) as any[];
     const oldDoc = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id) as any;
     const batchDetailsAllowedForUpdate = allowsBatchDetails(String(oldDoc?.documentType || ''));
+    if(oldDoc){const scope=documentLockScope(String(oldDoc.documentType||''));if(scope){const originalLock=findTransactionLock(String(oldDoc.firmId||''),String(oldDoc.documentDate||'').slice(0,10),scope);const targetLock=findTransactionLock(String(oldDoc.firmId||''),String(documentDate||oldDoc.documentDate||new Date().toISOString().slice(0,10)).slice(0,10),scope);const lock=originalLock||targetLock;if(lock)return res.status(423).json({error:`This ${scope.toLowerCase()} transaction is locked through ${lock.lockDate}.${lock.note?` Note: ${lock.note}`:''}`});}}
 
     // HARD RULE: on an existing transaction, an existing line cannot silently be
     // replaced with another item. The UI must first ask for explicit confirmation.
@@ -1446,7 +1486,7 @@ router.put('/:id' , (req: Request, res: Response) => {
 
     const updateDocumentStmt = db.prepare(`
       UPDATE documents SET documentDate=@documentDate, documentTime=@documentTime, partyId=@partyId, partyName=@partyName, partyType=@partyType,
-        phone=@phone, billingAddress=@billingAddress, shippingAddress=@shippingAddress, gstRegistrationId=@gstRegistrationId, godownId=@godownId, transactionType=@transactionType, status=@status, stateOfSupply=@stateOfSupply,
+        phone=@phone, billingAddress=@billingAddress, shippingAddress=@shippingAddress, gstRegistrationId=@gstRegistrationId, godownId=@godownId, transactionType=@transactionType, status=@status, stateOfSupply=@stateOfSupply, gstSupplyTreatment=@gstSupplyTreatment, gstReverseCharge=@gstReverseCharge, gstClassificationReviewed=@gstClassificationReviewed, gstLutBondNumber=@gstLutBondNumber, gstLutBondDate=@gstLutBondDate, gstPlaceOfSupply=@gstPlaceOfSupply,
         subtotal=@subtotal, discountAmount=@discountAmount, discountPercentage=@discountPercentage, taxAmount=@taxAmount,
         shippingCharges=@shippingCharges, packagingCharges=@packagingCharges, adjustment=@adjustment, roundOff=@roundOff,
         total=@total, paidAmount=@paidAmount, balanceAmount=@balanceAmount, paymentType=@paymentType, bankId=@bankId,
@@ -1456,6 +1496,11 @@ router.put('/:id' , (req: Request, res: Response) => {
     updateDocumentStmt.run({
       documentDate:resolvedUpdateDocumentDate, documentTime, partyId:normalizedUpdatePartyId, partyName:normalizedUpdatePartyName, partyType, phone:normalizedUpdatePhone,
       billingAddress, shippingAddress, gstRegistrationId:resolvedUpdateGstRegistrationId, godownId:updateGodownId || null, transactionType:normalizedUpdateTransactionType, status, stateOfSupply,
+      gstSupplyTreatment: gstSupplyTreatment === undefined ? (oldDoc?.gstSupplyTreatment || null) : (['taxable','zero_rated','exempt','nil_rated','non_gst','reverse_charge','export','sez_with_payment','sez_without_payment'].includes(String(gstSupplyTreatment)) ? String(gstSupplyTreatment) : null),
+      gstReverseCharge: gstReverseCharge === undefined ? Number(oldDoc?.gstReverseCharge || 0) : (gstReverseCharge === true || Number(gstReverseCharge) === 1 ? 1 : 0),
+      gstClassificationReviewed: gstClassificationReviewed === undefined ? Number(oldDoc?.gstClassificationReviewed || 0) : (gstClassificationReviewed === true || Number(gstClassificationReviewed) === 1 ? 1 : 0),
+      gstLutBondNumber: gstLutBondNumber === undefined ? (oldDoc?.gstLutBondNumber || null) : (String(gstLutBondNumber || '').trim() || null), gstLutBondDate: gstLutBondDate === undefined ? (oldDoc?.gstLutBondDate || null) : (String(gstLutBondDate || '').trim() || null),
+      gstPlaceOfSupply: gstPlaceOfSupply === undefined ? (oldDoc?.gstPlaceOfSupply || stateOfSupply || null) : (String(gstPlaceOfSupply || stateOfSupply || '').trim() || null),
       subtotal, discountAmount, discountPercentage, taxAmount,
       shippingCharges, packagingCharges, adjustment, roundOff,
       total, paidAmount:normalizedPaidAmount, balanceAmount:normalizedBalanceAmount, paymentType, bankId,
@@ -1659,6 +1704,9 @@ router.patch('/:id/trash', (req: Request, res: Response) => moveDocumentToRecycl
 router.patch('/:id/restore', (req: Request, res: Response) => {
   try {
     const firmId = String(req.body?.firmId || req.query?.firmId || '').trim();
+    const doc:any=firmId?db.prepare('SELECT * FROM documents WHERE id=? AND firmId=?').get(req.params.id,firmId):db.prepare('SELECT * FROM documents WHERE id=?').get(req.params.id);
+    if(!doc)return res.status(404).json({error:'Document not found in this company.'});
+    const scope=documentLockScope(String(doc.documentType||''));if(scope){const lock=findTransactionLock(String(doc.firmId||''),String(doc.documentDate||'').slice(0,10),scope);if(lock)return res.status(423).json({error:`This document is locked through ${lock.lockDate} and cannot be restored until it is unlocked.`});}
     const result = firmId
       ? db.prepare('UPDATE documents SET isDeleted=0, updatedAt=? WHERE id=? AND firmId=?').run(new Date().toISOString(), req.params.id, firmId)
       : db.prepare('UPDATE documents SET isDeleted=0, updatedAt=? WHERE id=?').run(new Date().toISOString(), req.params.id);
