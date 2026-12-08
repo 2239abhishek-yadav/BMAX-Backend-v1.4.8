@@ -76,7 +76,7 @@ export function computeGstr1(firmId: string, startDate: string, endDate: string)
     if (d.documentType === 'sale_return') { creditNotes.push(row); continue; }
     if (treatment === 'export' || treatment === 'zero_rated') { exports.push(row); continue; }
     if (treatment === 'sez_with_payment' || treatment === 'sez_without_payment') { sez.push(row); continue; }
-    if (treatment === 'exempt' || treatment === 'nil_rated' || treatment === 'non_gst') { nilRatedSupplies.push(row); continue; }
+    if (treatment === 'exempt' || treatment === 'nil_rated' || treatment === 'non_gst' || treatment === 'tax_free') { nilRatedSupplies.push(row); continue; }
     if (treatment === 'reverse_charge' || Number(d.gstReverseCharge || 0) === 1) { reviewRequired.push({ ...row, reviewReasons: ['Outward reverse-charge transaction needs recipient-liability review.'] }); continue; }
     if (d.partyGstin) { b2b.push(row); continue; }
     if (amounts.interstate && Number(d.total || 0) > B2C_LARGE_THRESHOLD) {
@@ -88,7 +88,7 @@ export function computeGstr1(firmId: string, startDate: string, endDate: string)
   const items = db.prepare(
     `SELECT di.hsnCode, di.name, di.unit, di.quantity, di.taxRate, di.taxAmount, di.amount,
             d.id as documentId, d.documentType, d.stateOfSupply, d.gstPlaceOfSupply,
-            d.gstSupplyTreatment, d.gstReverseCharge, d.partyId, d.total as invoiceTotal,
+            COALESCE(di.gstSupplyTreatment,d.gstSupplyTreatment) AS gstSupplyTreatment, d.gstReverseCharge, d.partyId, d.total as invoiceTotal,
             p.gstin as partyGstin
      FROM document_items di JOIN documents d ON d.id = di.documentId
      LEFT JOIN parties p ON p.id = d.partyId
@@ -112,11 +112,12 @@ export function computeGstr1(firmId: string, startDate: string, endDate: string)
     h.totalValue += taxableValue + taxAmount; hsnMap.set(hKey, h);
 
     if (it.documentType === 'sale_return') continue;
-    if (treatment === 'exempt' || treatment === 'nil_rated' || treatment === 'non_gst') {
+    if (treatment === 'exempt' || treatment === 'nil_rated' || treatment === 'non_gst' || treatment === 'tax_free') {
       const key = treatment;
       const row = nilMap.get(key) || { gstTreatment: treatment, taxableValue: 0, invoiceCount: 0 };
       row.taxableValue += taxableValue; nilMap.set(key, row); continue;
     }
+    if (treatment === 'deemed_export' || treatment === 'stock_transfer') { reviewRequired.push({ ...it, reviewReasons: [treatment === 'deemed_export' ? 'Deemed export requires notified-goods and supporting-document verification before statutory reporting.' : 'Stock transfer tax treatment depends on whether the locations are distinct persons/registrations.'] }); continue; }
     if (treatment !== 'taxable' && treatment !== 'unclassified') continue;
     if (!it.partyGstin && !b2cLargeIds.has(it.documentId)) {
       const key = `${it.gstPlaceOfSupply || it.stateOfSupply || 'Unknown'}|${Number(it.taxRate || 0)}|${interstate ? 'IGST' : 'CGST_SGST'}`;
@@ -279,7 +280,9 @@ export function computeGstr3b(firmId: string, startDate: string, endDate: string
 
 export function computeGstr2(firmId: string, startDate: string, endDate: string) {
  const rows=db.prepare(`SELECT d.id documentId,d.documentNumber,d.documentDate,d.documentType,d.partyName,p.gstin partyGstin,d.stateOfSupply,d.gstPlaceOfSupply,d.subtotal,d.discountAmount,d.taxAmount,d.total FROM documents d LEFT JOIN parties p ON p.id=d.partyId WHERE d.firmId=? AND d.documentType IN ('purchase_invoice','purchase_return') AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ORDER BY d.documentDate,d.documentNumber`).all(firmId,startDate,endDate) as any[];
- return rows.map(r=>({documentId:r.documentId,documentNumber:r.documentNumber,documentDate:r.documentDate,documentType:r.documentType,supplier:r.partyName,supplierGstin:r.partyGstin||'',placeOfSupply:r.gstPlaceOfSupply||r.stateOfSupply||'',taxableValue:+((Number(r.subtotal||0)-Number(r.discountAmount||0)).toFixed(2)),tax:+Number(r.taxAmount||0).toFixed(2),invoiceValue:+Number(r.total||0).toFixed(2),status:'Book Entry'}));
+ const lineRows=db.prepare(`SELECT di.documentId,di.name,di.hsnCode,di.quantity,di.unit,di.taxRate,di.taxAmount,di.amount,di.gstTaxCategory,COALESCE(di.gstSupplyTreatment,'unclassified') gstSupplyTreatment FROM document_items di JOIN documents d ON d.id=di.documentId WHERE d.firmId=? AND d.documentType IN ('purchase_invoice','purchase_return') AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ORDER BY d.documentDate,d.documentNumber,di.createdAt`).all(firmId,startDate,endDate) as any[];
+ const linesByDocument=new Map<string,any[]>(); for(const line of lineRows){const list=linesByDocument.get(String(line.documentId))||[];list.push({...line,taxableValue:+((Number(line.amount||0)-Number(line.taxAmount||0)).toFixed(2)),taxAmount:Number(line.taxAmount||0)});linesByDocument.set(String(line.documentId),list);}
+ return rows.map(r=>({documentId:r.documentId,documentNumber:r.documentNumber,documentDate:r.documentDate,documentType:r.documentType,supplier:r.partyName,supplierGstin:r.partyGstin||'',placeOfSupply:r.gstPlaceOfSupply||r.stateOfSupply||'',taxableValue:+((Number(r.subtotal||0)-Number(r.discountAmount||0)).toFixed(2)),tax:+Number(r.taxAmount||0).toFixed(2),invoiceValue:+Number(r.total||0).toFixed(2),items:linesByDocument.get(String(r.documentId))||[],status:'Book Entry'}));
 }
 
 const gstInvoiceKey = (value: any) => String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+(?=\d)/, '');

@@ -12,7 +12,6 @@ import addonRouter from './routes/addon.routes';
 import profileRouter from './routes/profile.routes';
 import cloudBackupRouter from './routes/cloud-backup.routes';
 import cloudSyncRouter from './routes/cloud-sync.routes';
-import nvidiaAiRouter from './routes/nvidia-ai.routes';
 import { ensureCrmSchema } from './lib/crm';
 import { accessControl } from './middleware/access-control';
 import { previewAddonActivation, activateAddon } from './lib/subscription';
@@ -97,7 +96,6 @@ app.use('/api/cloud-sync', cloudSyncRouter);
 app.use('/cloud-sync', cloudSyncRouter);
 app.use(accessControl);
 // AI document/chat gateway: validates the central account session and firm ownership before forwarding requests.
-app.use('/api/nvidia-ai', nvidiaAiRouter);
 app.use('/api', router);
 
 

@@ -14,7 +14,10 @@ export type GstSupplyTreatment =
   | 'reverse_charge'
   | 'export'
   | 'sez_with_payment'
-  | 'sez_without_payment';
+  | 'sez_without_payment'
+  | 'deemed_export'
+  | 'tax_free'
+  | 'stock_transfer';
 
 export type GstDirection = 'outward' | 'inward' | 'not_a_supply';
 export type GstRecipientClass = 'registered' | 'unregistered' | 'not_applicable';
@@ -51,7 +54,7 @@ const INWARD = new Set(['purchase_invoice', 'purchase_return', 'expense']);
 const ADJUSTMENTS = new Set(['sale_return', 'purchase_return']);
 const VALID_TREATMENTS = new Set<GstSupplyTreatment>([
   'taxable', 'zero_rated', 'exempt', 'nil_rated', 'non_gst',
-  'reverse_charge', 'export', 'sez_with_payment', 'sez_without_payment',
+  'reverse_charge', 'export', 'sez_with_payment', 'sez_without_payment', 'deemed_export', 'tax_free', 'stock_transfer',
 ]);
 
 function normalized(value?: string | null): string {

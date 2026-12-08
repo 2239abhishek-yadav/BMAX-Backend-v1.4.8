@@ -1122,6 +1122,16 @@ export function initializeDatabase() {
     if (!cols.includes('lutValidTo')) db.exec('ALTER TABLE firms ADD COLUMN lutValidTo TEXT');
   } catch (e) { console.warn('[DB] GST SEZ metadata migration skipped:', (e as any).message); }
 
+  // GST item and document-line classification metadata (additive/backwards-compatible).
+  try {
+    const itemCols = new Set((db.prepare('PRAGMA table_info(items)').all() as any[]).map(c=>c.name));
+    if (!itemCols.has('gstTaxCategory')) db.exec('ALTER TABLE items ADD COLUMN gstTaxCategory TEXT');
+    if (!itemCols.has('gstSupplyTreatment')) db.exec('ALTER TABLE items ADD COLUMN gstSupplyTreatment TEXT');
+    const lineCols = new Set((db.prepare('PRAGMA table_info(document_items)').all() as any[]).map(c=>c.name));
+    if (!lineCols.has('gstTaxCategory')) db.exec('ALTER TABLE document_items ADD COLUMN gstTaxCategory TEXT');
+    if (!lineCols.has('gstSupplyTreatment')) db.exec('ALTER TABLE document_items ADD COLUMN gstSupplyTreatment TEXT');
+  } catch(e) { console.warn('[DB] GST item/line classification migration skipped:', e); }
+
   // GST transaction-entry metadata (additive/backwards-compatible).
   // Values are explicit user selections; a zero tax rate is never used to infer treatment.
   try {
@@ -1252,6 +1262,7 @@ export function initializeDatabase() {
       mrp:'REAL DEFAULT 0',
       discount1:'REAL DEFAULT 0',
       volumeDiscount:'REAL DEFAULT 0',
+      maxDiscountPercentage:'REAL DEFAULT 100',
       mfgDate:'TEXT'
     };
     for (const [col,type] of Object.entries(itemAdditions)) {
@@ -1303,6 +1314,8 @@ export function initializeDatabase() {
     if (!csCols.has('schemeBuyQty')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN schemeBuyQty REAL DEFAULT 0');
     if (!csCols.has('schemeFreeQty')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN schemeFreeQty REAL DEFAULT 0');
     if (!csCols.has('gstPriceMode')) db.exec("ALTER TABLE counter_sale_items ADD COLUMN gstPriceMode TEXT DEFAULT 'exclusive'");
+    if (!csCols.has('gstTaxCategory')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN gstTaxCategory TEXT');
+    if (!csCols.has('gstSupplyTreatment')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN gstSupplyTreatment TEXT');
     if (!csCols.has('expiryMonth')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN expiryMonth INTEGER');
     if (!csCols.has('expiryYear')) db.exec('ALTER TABLE counter_sale_items ADD COLUMN expiryYear INTEGER');
   } catch(e) { console.warn('[DB] counter sale batch expiry migration:', (e as any).message); }

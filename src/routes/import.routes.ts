@@ -25,10 +25,11 @@ try { db.exec("ALTER TABLE items ADD COLUMN mrp REAL DEFAULT 0"); } catch {}
 try { db.exec("ALTER TABLE items ADD COLUMN discount1 REAL DEFAULT 0"); } catch {}
 try { db.exec("ALTER TABLE items ADD COLUMN volumeDiscount REAL DEFAULT 0"); } catch {}
 try { db.exec("ALTER TABLE items ADD COLUMN mfgDate TEXT"); } catch {}
+try { db.exec("CREATE TABLE IF NOT EXISTS item_companies (id TEXT PRIMARY KEY, firmId TEXT NOT NULL, name TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, FOREIGN KEY (firmId) REFERENCES firms(id) ON DELETE CASCADE)"); db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_item_companies_firm_name ON item_companies(firmId,name COLLATE NOCASE)'); } catch {}
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
 /* ─── GSTIN rate slab lookup ────────────────────────────────────────────── */
-const VALID_GST = ['0', '5', '18'];
+const VALID_GST = ['0', '3', '5', '18', '40'];
 
 /* ─── helper: coerce any cell value to a trimmed string ─────────────────── */
 function cellStr(v: any): string {
@@ -37,6 +38,53 @@ function cellStr(v: any): string {
 }
 
 /** Normalize item names for reliable Opening Stock Excel matching. */
+/** Read-only workbook extraction for XVRO universal AI Import. No business records are written here. */
+router.post('/ai-document/preview', upload.single('file'), (req: Request, res: Response) => {
+  try {
+    const firmId = String(req.body?.firmId || req.headers['x-bmax-firm-id'] || '').trim();
+    if (!firmId) return res.status(400).json({ success: false, error: 'Company context is missing. Close AI Import and reopen it.' });
+    if (!req.file) return res.status(400).json({ success: false, error: 'Choose an Excel or CSV file first.' });
+    const fileName = String(req.file.originalname || '').toLowerCase();
+    if (!/\.(xlsx|xls|csv)$/i.test(fileName)) return res.status(415).json({ success: false, error: 'AI Import supports .xlsx, .xls and .csv spreadsheets.' });
+    const workbook = XLSX.read(req.file.buffer, { type: 'buffer', cellDates: true, raw: false });
+    const allSheetNames = (workbook.SheetNames || []).filter((name: string) => name.toLowerCase() !== 'instructions');
+    if (allSheetNames.length > 10) throw new Error('This workbook has more than 10 data sheets. Split it into smaller files and retry.');
+    const sheetNames = allSheetNames;
+    if (!sheetNames.length) return res.status(422).json({ success: false, error: 'No readable data sheet was found in this workbook.' });
+    let totalRows = 0, totalCells = 0, totalTextChars = 0;
+    const sheets = sheetNames.map((name: string) => {
+      const worksheet = workbook.Sheets[name];
+      const rangeRef = String(worksheet?.['!ref'] || '');
+      if (rangeRef) {
+        const range = XLSX.utils.decode_range(rangeRef);
+        const declaredRows = range.e.r - range.s.r + 1;
+        const declaredColumns = range.e.c - range.s.c + 1;
+        if (declaredRows > 25000 || declaredColumns > 80 || declaredRows * declaredColumns > 300000) throw new Error('This workbook sheet exceeds the safe row/column range. Remove unused rows or columns and retry.');
+      }
+      const rawRows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '', blankrows: false, raw: false }) as any[][];
+      const rows = rawRows.map((row: any[]) => {
+        if (!Array.isArray(row) || row.length > 80) throw new Error('A sheet has more than 80 columns. Remove unused columns and retry.');
+        return row.map((value: any) => {
+          if (value instanceof Date) return value.toISOString().slice(0, 10);
+          if (typeof value === 'number') return Number.isFinite(value) ? value : '';
+          if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+          const cleaned = String(value ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').slice(0, 300);
+          totalTextChars += cleaned.length;
+          return cleaned;
+        });
+      });
+      totalRows += rows.length;
+      totalCells += rows.reduce((sum, row) => sum + row.length, 0);
+      if (totalRows > 25000 || totalCells > 300000 || totalTextChars > 5000000) throw new Error('This workbook exceeds 25,000 rows, 300,000 cells or the safe text-size limit. Split it into smaller files and retry.');
+      return { name: String(name).slice(0, 80), rows };
+    });
+    return res.json({ success: true, data: { fileName: String(req.file.originalname || 'document').slice(0, 180), sheets, rowCount: totalRows } });
+  } catch (err: any) {
+    const status = /exceeds|more than 80 columns|more than 10 data sheets/i.test(String(err?.message || '')) ? 413 : 422;
+    return res.status(status).json({ success: false, error: err?.message || 'Unable to read this spreadsheet. Check the file and retry.' });
+  }
+});
+
 function normalizeOpeningStockItemName(value: any): string {
   return cellStr(value).normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ').trim();
 }
@@ -44,11 +92,13 @@ function normalizeOpeningStockCode(value: any): string {
   return cellStr(value).normalize('NFKC').toLocaleLowerCase().trim();
 }
 
-/** Safe item-import error mapping. Internal database/Node details stay in server logs only. */
+/** Convert known item-import failures into safe, user-facing reasons.
+ * Never return raw SQLite/Node errors, SQL, paths, stack traces or schema names.
+ */
 function getSafeItemImportError(err: any): string {
   const message = String(err?.message || err || '');
   const lower = message.toLowerCase();
-  if (/barcode already assigned|duplicate barcode/.test(lower)) return 'Barcode is already assigned to another item. Check the barcode before importing.';
+  if (/barcode already assigned|duplicate barcode/.test(lower)) return 'Barcode is already assigned to another item. Check the barcode or enable Allow Duplicate Barcode in Item Settings.';
   if (/unit 1 and unit 2 must be different/.test(lower)) return 'Unit 1 and Unit 2 must be different.';
   if (/unit conversion must be > 0/.test(lower)) return 'Unit Conversion must be greater than 0 when Unit 2 is selected.';
   if (/opening stock/.test(lower) && /(decimal|precision|whole|integer)/.test(lower)) return 'Opening Stock must use a quantity format allowed for this item.';
@@ -59,12 +109,19 @@ function getSafeItemImportError(err: any): string {
     if (/\.name/.test(lower)) return 'An item with this name already exists.';
     return 'This row conflicts with an existing item. Check its name, item code and barcode.';
   }
-  if (/not null constraint failed/.test(lower)) return 'A required item detail is missing. Check the row values and try again.';
+  if (/not null constraint failed/.test(lower)) {
+    if (/\.name/.test(lower)) return 'Item Name is required.';
+    if (/\.firmid/.test(lower)) return 'The company context is missing. Close the import and reopen it.';
+    return 'A required item detail is missing. Check the row values and try again.';
+  }
   if (/check constraint failed/.test(lower)) return 'One of the values is outside the allowed range. Check rates, quantities and discount percentages.';
   if (/foreign key constraint failed/.test(lower)) return 'A selected Unit, Category or Company is no longer available. Check the master details and try again.';
+  if (/unit conversion/.test(lower)) return 'Check Unit 1, Unit 2 and the Unit Conversion value.';
   return 'This item could not be imported. Check this row’s item details; if the issue continues, contact B-MAX support with the row number.';
 }
+
 function logImportFailure(stage: string, err: any) {
+  // Internal diagnostic only. Never send this detail to the renderer/customer.
   console.error(`[BMAX Excel Import] ${stage} failed`, err?.stack || err?.message || err);
 }
 
@@ -107,6 +164,33 @@ function resolveOrCreateItemMasters(firmId: string, d: any, now: string) {
   return { unitId, secondaryUnitId, categoryId, companyId };
 }
 
+/* ─── CURRENT MASTER DATA EXPORTS (round-trip compatible with import templates) ─── */
+router.get('/items/export', (req: Request, res: Response) => {
+  try {
+    const firmId=String(req.query.firmId||'').trim();
+    if(!firmId)return res.status(400).json({error:'firmId required'});
+    const rows=db.prepare(`SELECT i.*,u.shortName AS unit1Short,u2.shortName AS unit2Short,
+      c.name AS categoryName,ic.name AS companyName
+      FROM items i LEFT JOIN units u ON u.id=i.unitId LEFT JOIN units u2 ON u2.id=i.secondaryUnitId
+      LEFT JOIN categories c ON c.id=i.categoryId LEFT JOIN item_companies ic ON ic.id=i.companyId
+      WHERE i.firmId=? ORDER BY i.name COLLATE NOCASE`).all(firmId) as any[];
+    const headers=['Item Code','Barcode','Item Name*','Unit 1','Unit 2','Unit Conversion (Unit 2 = how many Unit 1)','HSN Code','GST Rate (%)','MRP','Selling Rate','Discount %','Discount 1 %','Volume Discount %','Purchase Rate','Purchase Tax Inclusive (YES/NO)','Sale Tax Inclusive (YES/NO)','Type (PRODUCT/SERVICE)','Category Name','Min Stock Level','Opening Stock','Storage Location','Packing','Batch Number','MFG Date','Expiry Date','Description','Company Name','GST Tax Category'];
+    const data=rows.map(x=>[x.itemCode||'',x.barcode||'',x.name||'',x.unit1Short||'',x.unit2Short||'',x.conversionFactor||1,x.hsnCode||'',x.taxRate||'0',x.mrp||0,x.salePrice||0,x.saleDiscount||0,x.discount1||0,x.volumeDiscount||0,x.purchasePrice||0,Number(x.purchasePriceTaxInclusive)?'YES':'NO',Number(x.salePriceTaxInclusive)?'YES':'NO',x.type||'PRODUCT',x.categoryName||'',x.minStockLevel||0,x.openingStock||0,x.location||'',x.packing||'',x.batchNumber||'',x.mfgDate||'',x.expiryDate||'',x.description||'',x.companyName||'',x.gstTaxCategory||'TAXABLE']);
+    const wb=XLSX.utils.book_new();const ws=XLSX.utils.aoa_to_sheet([headers,...data]);XLSX.utils.book_append_sheet(wb,ws,'Items');
+    const buf=XLSX.write(wb,{type:'buffer',bookType:'xlsx'});res.setHeader('Content-Disposition','attachment; filename="bmax_items_export.xlsx"');res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.send(buf);
+  }catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+});
+router.get('/parties/export', (req: Request, res: Response) => {
+  try {
+    const firmId=String(req.query.firmId||'').trim();if(!firmId)return res.status(400).json({error:'firmId required'});
+    const rows=db.prepare('SELECT name,type,phone,email,gstin,pan,address,city,state,pincode,creditLimit,openingBalance FROM parties WHERE firmId=? ORDER BY name COLLATE NOCASE').all(firmId) as any[];
+    const headers=['Name*','Type* (customer/supplier/both)','Phone','Email','GSTIN','PAN','Address','City','State','Pincode','Credit Limit','Opening Balance'];
+    const data=rows.map(x=>[x.name||'',x.type||'customer',x.phone||'',x.email||'',x.gstin||'',x.pan||'',x.address||'',x.city||'',x.state||'',x.pincode||'',x.creditLimit||0,x.openingBalance||0]);
+    const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([headers,...data]),'Parties');
+    const buf=XLSX.write(wb,{type:'buffer',bookType:'xlsx'});res.setHeader('Content-Disposition','attachment; filename="bmax_parties_export.xlsx"');res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.send(buf);
+  }catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+});
+
 /* ─── ITEMS TEMPLATE ────────────────────────────────────────────────────── */
 router.get('/items/template', (_req: Request, res: Response) => {
   try {
@@ -119,13 +203,13 @@ router.get('/items/template', (_req: Request, res: Response) => {
       'MRP', 'Selling Rate', 'Discount %', 'Discount 1 %', 'Volume Discount %',
       'Purchase Rate', 'Purchase Tax Inclusive (YES/NO)', 'Sale Tax Inclusive (YES/NO)',
       'Type (PRODUCT/SERVICE)', 'Category Name', 'Min Stock Level', 'Opening Stock',
-      'Storage Location', 'Packing', 'Batch Number', 'MFG Date', 'Expiry Date', 'Description', 'Company Name'
+      'Storage Location', 'Packing', 'Batch Number', 'MFG Date', 'Expiry Date', 'Description', 'Company Name', 'GST Tax Category'
     ];
     const sample = [
       'ITEM-001', '8901234567890', 'Basmati Rice 5kg', 'KG', 'BAG',
       '5', '1006', '5', '450', '430', '5', '2', '3',
       '380', 'NO', 'NO', 'PRODUCT', 'Grocery', '10', '100',
-      'Shelf A-1', '5 KG', 'B240901', '2026-09-01', '2027-09-01', 'Premium brand', 'B-MAX Demo Company'
+      'Shelf A-1', '5 KG', 'B240901', '2026-09-01', '2027-09-01', 'Premium brand', 'B-MAX Demo Company', 'TAXABLE'
     ];
     const ws = XLSX.utils.aoa_to_sheet([headers, sample]);
     ws['!cols'] = headers.map((h) => ({ wch: Math.max(18, Math.min(38, h.length + 4)) }));
@@ -137,7 +221,7 @@ router.get('/items/template', (_req: Request, res: Response) => {
       ['REQUIRED: Item Name only.'],
       ['Optional: Item Code, Barcode, Unit 1, Unit 2, HSN, GST, MRP, Selling Rate, discounts, purchase rate, packing, batch and dates.'],
       ['Unit 1 and Unit 2 are unit-of-measure fields; they are NOT mandatory. Unit 1 may be PCS, Number, Kilogram, Box, etc. If Unit 2 is supplied, Unit Conversion must be greater than 0. Missing Unit, Category and Company masters are created automatically during commit.'],
-      ['GST Rate (%) currently accepts 0, 5 or 18.'],
+      ['New item imports accept GST rates 0, 3, 5, 18 or 40. Historical 12%/28% transactions remain readable but are not offered for new item creation.'],
       ['Discount %, Discount 1 % and Volume Discount % are optional percentages from 0 to 100. They are stored on the item master for use by later billing/rate enhancements.'],
       ['MRP and Selling Rate are optional numeric rates.'],
       ['Batch Number, Packing, MFG Date and Expiry Date are optional. Batch-specific data is used only when batch tracking is enabled/configured.'],
@@ -230,9 +314,8 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
     const allowDuplicateItems = itemSettings.allowDuplicateItems;
     const allowDuplicateBarcode = itemSettings.allowDuplicateBarcode;
     const existingBarcodeOwners = new Map<string, string>();
-    for (const item of existingItems) {
-      const key = cellStr(item.barcode).trim().toLowerCase();
-      if (key && !existingBarcodeOwners.has(key)) existingBarcodeOwners.set(key, cellStr(item.name).trim().toLowerCase());
+    for (const item of (db.prepare("SELECT barcode,name FROM items WHERE firmId=? AND barcode IS NOT NULL AND TRIM(barcode)<>''").all(firmId) as any[])) {
+      const code = cellStr(item.barcode).trim().toLowerCase(); if (code && !existingBarcodeOwners.has(code)) existingBarcodeOwners.set(code, cellStr(item.name).trim().toLowerCase());
     }
     const seenImportBarcodes = new Map<string, string>();
 
@@ -251,7 +334,7 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
       let itemCode='', barcode='', name='', unit1Short='', unit2Short='', hsnCode='', taxRate='0',
           mrp=0, salePrice=0, saleDiscount=0, discount1=0, volumeDiscount=0, purPrice=0,
           purTaxInc=0, saleTaxInc=0, type='PRODUCT', catName='', minStock=0, openStock=0,
-          location='', packing='', batchNumber='', mfgDate='', expiryDate='', description='', companyName='', convFactor=0;
+          location='', packing='', batchNumber='', mfgDate='', expiryDate='', description='', companyName='', gstTaxCategory='TAXABLE', convFactor=0;
       if (isLegacyTemplate) {
         name=cellStr(row[0]); type=cellStr(row[1]).toUpperCase()||'PRODUCT'; hsnCode=cellStr(row[2]); itemCode=cellStr(row[3]);
         catName=cellStr(row[4]); unit1Short=cellStr(row[5]).toUpperCase(); unit2Short=cellStr(row[6]).toUpperCase(); convFactor=parseFloat(cellStr(row[7]))||0;
@@ -264,7 +347,7 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
         saleDiscount=parseFloat(cellStr(row[10]))||0; discount1=parseFloat(cellStr(row[11]))||0; volumeDiscount=parseFloat(cellStr(row[12]))||0; purPrice=parseFloat(cellStr(row[13]))||0;
         purTaxInc=cellStr(row[14]).toUpperCase()==='YES'?1:0; saleTaxInc=cellStr(row[15]).toUpperCase()==='YES'?1:0; type=cellStr(row[16]).toUpperCase()||'PRODUCT';
         catName=cellStr(row[17]); minStock=parseFloat(cellStr(row[18]))||0; openStock=parseFloat(cellStr(row[19]))||0; location=cellStr(row[20]); packing=cellStr(row[21]);
-        batchNumber=cellStr(row[22]); mfgDate=cellStr(row[23]); expiryDate=cellStr(row[24]); description=cellStr(row[25]); companyName=cellStr(row[26]);
+        batchNumber=cellStr(row[22]); mfgDate=cellStr(row[23]); expiryDate=cellStr(row[24]); description=cellStr(row[25]); companyName=cellStr(row[26]); gstTaxCategory=cellStr(row[27])||'TAXABLE';
       }
 
       // Service rows are non-stock items: enforce Unit 1 only before validation/preview.
@@ -277,20 +360,24 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
       if (!name) errs.push('Name is required');
       if (!['PRODUCT', 'SERVICE'].includes(type)) errs.push(`Type must be PRODUCT or SERVICE (got "${type}")`);
       if (itemCode && existingCodes.has(itemCode.toLowerCase()) && !allowDuplicateItemCode) errs.push(`Item code "${itemCode}" already exists`);
-      if (barcode && !allowDuplicateBarcode) {
-        const key = barcode.trim().toLowerCase();
-        const itemName = name.trim().toLowerCase();
-        const existingOwner = existingBarcodeOwners.get(key);
-        const importedOwner = seenImportBarcodes.get(key);
-        const sameExistingItemWillBeReused = !allowDuplicateItems && existingOwner === itemName;
-        const sameImportedItemWillBeReused = !allowDuplicateItems && importedOwner === itemName;
-        if ((existingOwner && !sameExistingItemWillBeReused) || (importedOwner && !sameImportedItemWillBeReused)) errs.push(`Barcode "${barcode}" is already assigned. Enable Allow Duplicate Barcode in Item Settings to reuse it.`);
-        if (!seenImportBarcodes.has(key)) seenImportBarcodes.set(key, itemName);
+      if (barcode) {
+        const normalizedBarcode = barcode.trim().toLowerCase();
+        const normalizedName = name.trim().toLowerCase();
+        const existingOwner = existingBarcodeOwners.get(normalizedBarcode);
+        const importedOwner = seenImportBarcodes.get(normalizedBarcode);
+        const sameExistingItemWillBeReused = !allowDuplicateItems && existingOwner === normalizedName;
+        const sameImportedItemWillBeReused = !allowDuplicateItems && importedOwner === normalizedName;
+        if (!allowDuplicateBarcode && ((existingOwner && !sameExistingItemWillBeReused) || (importedOwner && !sameImportedItemWillBeReused))) {
+          errs.push(`Barcode "${barcode}" is already assigned. Enable Allow Duplicate Barcode in Item Settings to reuse it.`);
+        }
+        if (!seenImportBarcodes.has(normalizedBarcode)) seenImportBarcodes.set(normalizedBarcode, normalizedName);
       }
       if (salePrice < 0) errs.push('Selling Rate cannot be negative');
       if (mrp < 0) errs.push('MRP cannot be negative');
       for (const [label, value] of [['Discount %', saleDiscount], ['Discount 1 %', discount1], ['Volume Discount %', volumeDiscount]] as const) { if (value < 0 || value > 100) errs.push(`${label} must be between 0 and 100`); }
-      if (!VALID_GST.includes(taxRate)) errs.push(`GST Rate must be 0, 5, or 18 (got "${taxRate}")`);
+      if (!VALID_GST.includes(taxRate)) errs.push(`GST Rate must be 0, 3, 5, 18, or 40 (got "${taxRate}")`);
+      const validGstCategories=['TAXABLE','TAX_FREE','EXEMPT','NIL_RATED','DEEMED_EXPORT','EXPORT_ZERO_RATED','SEZ_ZERO_RATED','SEZ_ZERO_RATED_WITH_PAYMENT','UNREGISTERED_CUSTOMER','STOCK_TRANSFER','NON_GST'];
+      if (!validGstCategories.includes(gstTaxCategory)) errs.push(`GST Tax Category is invalid (got "${gstTaxCategory}")`);
 
       let unitId: string | undefined = unit1Short ? unitMap[unit1Short] : undefined;
       let secondaryUnitId: string | undefined = unit2Short ? unitMap[unit2Short] : undefined;
@@ -307,7 +394,7 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
 
       results.push({
         rowNum, status, errors: errs,
-        data: { name, type, hsnCode, itemCode, barcode, catName, unit1Short, unit2Short,
+        data: { name, type, hsnCode, gstTaxCategory, itemCode, barcode, catName, unit1Short, unit2Short,
           convFactor, mrp, salePrice, saleDiscount, discount1, volumeDiscount, saleTaxInc,
           purPrice, purTaxInc, taxRate, openStock, minStock, location, packing, batchNumber,
           mfgDate, expiryDate, description, companyName, unitId, secondaryUnitId, categoryId, companyId, autoCreateMasters: { unit1: !!unit1Short && !unitId, unit2: !!unit2Short && !secondaryUnitId, category: !!catName && !categoryId, company: !!companyName && !companyId } }
@@ -316,7 +403,8 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
 
     res.json({ success: true, data: { rows: results, summary: { total: results.length, ok, errors } } });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    logImportFailure('items preview', err);
+    res.status(400).json({ error: 'Excel preview could not be generated. Check that the file is a valid .xlsx, .xls or .csv file with the B-MAX item template columns.', code: 'ITEM_IMPORT_PREVIEW_FAILED' });
   }
 });
 
@@ -332,16 +420,16 @@ router.post('/items/commit', (req: Request, res: Response) => {
     const itemSettings = getModuleSettings(String(firmId), 'items');
     const allowDuplicateItems = itemSettings.allowDuplicateItems;
     const allowDuplicateBarcode = itemSettings.allowDuplicateBarcode;
-    const importBarcodeOwners = new Map<string, string>();
+    const importBarcodes = new Map<string, string>();
 
     const insertStmt = db.prepare(`
       INSERT INTO items (id, firmId, name, type, hsnCode, itemCode, sku, barcode, description,
         categoryId, companyId, unitId, secondaryUnitId, conversionFactor,
         mrp, salePrice, salePriceTaxInclusive, saleDiscount, saleDiscountType, discount1, volumeDiscount,
-        purchasePrice, purchasePriceTaxInclusive, taxRate, openingStock, currentStock, minStockLevel, location,
+        purchasePrice, purchasePriceTaxInclusive, taxRate, gstTaxCategory, gstSupplyTreatment, openingStock, currentStock, minStockLevel, location,
         packing, batchNumber, mfgDate, expiryDate,
         isActive, isFavorite, allowNegativeStock, createdAt, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)
     `);
 
     const updateStmt = db.prepare(`
@@ -349,7 +437,7 @@ router.post('/items/commit', (req: Request, res: Response) => {
         categoryId=?, companyId=?, unitId=?, secondaryUnitId=?, conversionFactor=?,
         mrp=?, salePrice=?, salePriceTaxInclusive=?, saleDiscount=?, saleDiscountType=?,
         discount1=?, volumeDiscount=?, purchasePrice=?, purchasePriceTaxInclusive=?,
-        taxRate=?, minStockLevel=?, location=?, packing=?, batchNumber=?, mfgDate=?, expiryDate=?, updatedAt=?
+        taxRate=?, gstTaxCategory=?, gstSupplyTreatment=?, minStockLevel=?, location=?, packing=?, batchNumber=?, mfgDate=?, expiryDate=?, updatedAt=?
       WHERE firmId=? AND LOWER(name)=LOWER(?)
     `);
 
@@ -358,20 +446,24 @@ router.post('/items/commit', (req: Request, res: Response) => {
         const row = rows[rowIndex];
         if (row.status !== 'ok') { skipped++; continue; }
         const d = row.data || {};
-        const savepoint = `bmax_render_item_import_${rowIndex}`;
+        if(String(d.type||'PRODUCT').toUpperCase()==='SERVICE'){d.type='SERVICE';d.unit2Short='';d.secondaryUnitId=null;d.convFactor=1;d.openStock=0;d.minStock=0;d.batchNumber='';d.mfgDate='';d.expiryDate='';d.packing='';}
+        const savepoint = `bmax_item_import_${rowIndex}`;
         db.exec(`SAVEPOINT ${savepoint}`);
         try {
         const decimalEnabled = d.decimalEnabled === true || d.decimalEnabled === 1 || String(d.decimalEnabled||'').toLowerCase() === 'yes' ? 1 : 0;
         assertItemQuantityPrecision({name:d.name,decimalEnabled}, d.openStock ?? 0, 'Opening stock');
         assertItemQuantityPrecision({name:d.name,decimalEnabled}, d.minStockLevel ?? d.minStock ?? 0, 'Minimum stock level');
-        const existing = allowDuplicateItems ? null : db.prepare('SELECT id,type,currentStock FROM items WHERE firmId = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND isActive=1 LIMIT 1').get(firmId, d.name) as any;
         const normalizedBarcode = cellStr(d.barcode).trim().toLowerCase();
+        const existing = allowDuplicateItems ? null : db.prepare('SELECT id,type,currentStock FROM items WHERE firmId = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND isActive=1 LIMIT 1').get(firmId, d.name) as any;
         if (normalizedBarcode && !allowDuplicateBarcode) {
           const duplicateBarcode = db.prepare("SELECT id FROM items WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(firmId, normalizedBarcode) as any;
-          if (duplicateBarcode && String(duplicateBarcode.id) !== String(existing?.id || '')) throw new Error(`Barcode already assigned to another item: ${d.barcode}. Enable Allow Duplicate Barcode in Item Settings.`);
-          const priorName = importBarcodeOwners.get(normalizedBarcode);
-          const currentName = String(d.name || '').trim().toLowerCase();
-          if (priorName && (allowDuplicateItems || priorName !== currentName)) throw new Error(`Duplicate barcode in this Excel file: ${d.barcode}. Enable Allow Duplicate Barcode in Item Settings.`);
+          if (duplicateBarcode && String(duplicateBarcode.id) !== String(existing?.id || '')) {
+            throw new Error(`Barcode already assigned to another item: ${d.barcode}. Enable Allow Duplicate Barcode in Item Settings. No partial import was committed.`);
+          }
+          const priorImportName = importBarcodes.get(normalizedBarcode);
+          if (priorImportName && !allowDuplicateBarcode) {
+            throw new Error(`Duplicate barcode in this Excel file: ${d.barcode}. Enable Allow Duplicate Barcode in Item Settings. No partial import was committed.`);
+          }
         }
         const masters = resolveOrCreateItemMasters(firmId, d, now);
         d.unitId = masters.unitId; d.secondaryUnitId = masters.secondaryUnitId; d.categoryId = masters.categoryId; d.companyId = masters.companyId;
@@ -387,7 +479,7 @@ router.post('/items/commit', (req: Request, res: Response) => {
             d.categoryId || null, d.companyId || null, d.unitId || null, d.secondaryUnitId || null,
             d.secondaryUnitId ? (d.convFactor || 1) : 1,
             d.mrp, d.salePrice, d.saleTaxInc, d.saleDiscount, 'percentage', d.discount1, d.volumeDiscount,
-            d.purPrice, d.purTaxInc, d.taxRate, d.minStock, d.location, d.packing || null, d.batchNumber || null,
+            d.purPrice, d.purTaxInc, d.taxRate, d.gstTaxCategory, ({TAXABLE:'taxable',TAX_FREE:'tax_free',EXEMPT:'exempt',NIL_RATED:'nil_rated',DEEMED_EXPORT:'deemed_export',EXPORT_ZERO_RATED:'export',SEZ_ZERO_RATED:'sez_without_payment',SEZ_ZERO_RATED_WITH_PAYMENT:'sez_with_payment',UNREGISTERED_CUSTOMER:'taxable',STOCK_TRANSFER:'stock_transfer',NON_GST:'non_gst'} as any)[d.gstTaxCategory] || 'taxable', d.minStock, d.location, d.packing || null, d.batchNumber || null,
             d.mfgDate || null, d.expiryDate || null, now,
             firmId, d.name
           );
@@ -398,13 +490,13 @@ router.post('/items/commit', (req: Request, res: Response) => {
             d.categoryId || null, d.companyId || null, d.unitId || null, d.secondaryUnitId || null,
             d.secondaryUnitId ? (d.convFactor || 1) : 1,
             d.mrp, d.salePrice, d.saleTaxInc, d.saleDiscount, 'percentage', d.discount1, d.volumeDiscount,
-            d.purPrice, d.purTaxInc, d.taxRate, d.openStock, d.openStock, d.minStock, d.location,
+            d.purPrice, d.purTaxInc, d.taxRate, d.gstTaxCategory, ({TAXABLE:'taxable',TAX_FREE:'tax_free',EXEMPT:'exempt',NIL_RATED:'nil_rated',DEEMED_EXPORT:'deemed_export',EXPORT_ZERO_RATED:'export',SEZ_ZERO_RATED:'sez_without_payment',SEZ_ZERO_RATED_WITH_PAYMENT:'sez_with_payment',UNREGISTERED_CUSTOMER:'taxable',STOCK_TRANSFER:'stock_transfer',NON_GST:'non_gst'} as any)[d.gstTaxCategory] || 'taxable', d.openStock, d.openStock, d.minStock, d.location,
             d.packing || null, d.batchNumber || null, d.mfgDate || null, d.expiryDate || null,
             now, now
           );
           inserted++;
         }
-        if (normalizedBarcode) importBarcodeOwners.set(normalizedBarcode, String(d.name || '').trim().toLowerCase());
+        if (normalizedBarcode && !allowDuplicateBarcode) importBarcodes.set(normalizedBarcode, String(d.name || '').trim().toLowerCase());
         db.exec(`RELEASE SAVEPOINT ${savepoint}`);
         } catch (rowError: any) {
           db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
@@ -500,7 +592,8 @@ router.post('/parties/preview', upload.single('file'), (req: Request, res: Respo
 
     res.json({ success: true, data: { rows: results, summary: { total: results.length, ok, errors } } });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    logImportFailure('parties preview', err);
+    res.status(400).json({ error: 'Party preview could not be generated. Check that the file is a valid Excel file with the B-MAX party template columns.', code: 'PARTY_IMPORT_PREVIEW_FAILED' });
   }
 });
 

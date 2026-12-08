@@ -8,8 +8,9 @@ import { assertItemQuantityPrecision } from '../lib/quantityPolicy';
 import { getVisibilitySettings, getModuleSettings } from '../lib/moduleSettings';
 import * as XLSX from 'xlsx';
 
+import { isGstTaxCategoryCode, normalizeGstRate } from '../lib/gst-tax-categories';
+
 const router = Router();
-const VALID_GST_SLABS = [0, 5, 18];
 const uploadRoot = process.env.UPLOADS_DIR || path.join(process.env.DB_PATH || path.join(process.cwd(), 'data'), 'uploads');
 const itemImageDir = path.join(uploadRoot, 'items');
 if (!fs.existsSync(itemImageDir)) fs.mkdirSync(itemImageDir, { recursive: true });
@@ -40,7 +41,7 @@ router.get('/export/excel', (req: Request, res: Response) => {
     const categoryId = String(req.query.categoryId || '').trim();
     let q = `SELECT i.itemCode AS [Item Code], i.accessionCode AS [Accession Number], i.barcode AS [Barcode], i.name AS [Item Name],
       u.shortName AS [Unit 1], su.shortName AS [Unit 2], i.conversionFactor AS [Unit Conversion],
-      i.hsnCode AS [HSN Code], i.taxRate AS [GST Rate (%)], i.mrp AS [MRP], i.salePrice AS [Selling Rate],
+      i.hsnCode AS [HSN Code], i.taxRate AS [GST Rate (%)], i.gstTaxCategory AS [GST Tax Category], i.mrp AS [MRP], i.salePrice AS [Selling Rate],
       i.saleDiscount AS [Discount %], i.discount1 AS [Discount 1 %], i.volumeDiscount AS [Volume Discount %],
       i.purchasePrice AS [Purchase Rate], CASE WHEN i.purchasePriceTaxInclusive=1 THEN 'YES' ELSE 'NO' END AS [Purchase Tax Inclusive (YES/NO)],
       CASE WHEN i.salePriceTaxInclusive=1 THEN 'YES' ELSE 'NO' END AS [Sale Tax Inclusive (YES/NO)],
@@ -59,7 +60,7 @@ router.get('/export/excel', (req: Request, res: Response) => {
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(rows, { skipHeader: false });
     ws['!cols'] = Object.keys(rows[0] || {
-      'Item Code':'','Accession Number':'','Barcode':'','Item Name':'','Unit 1':'','Unit 2':'','Unit Conversion':'','HSN Code':'','GST Rate (%)':'','MRP':'','Selling Rate':'','Discount %':'','Discount 1 %':'','Volume Discount %':'','Purchase Rate':'','Purchase Tax Inclusive (YES/NO)':'','Sale Tax Inclusive (YES/NO)':'','Type (PRODUCT/SERVICE)':'','Category Name':'','Min Stock Level':'','Opening Stock':'','Storage Location':'','Packing':'','Batch Number':'','MFG Date':'','Expiry Date':'','Description':''
+      'Item Code':'','Accession Number':'','Barcode':'','Item Name':'','Unit 1':'','Unit 2':'','Unit Conversion':'','HSN Code':'','GST Rate (%)':'','GST Tax Category':'','MRP':'','Selling Rate':'','Discount %':'','Discount 1 %':'','Volume Discount %':'','Purchase Rate':'','Purchase Tax Inclusive (YES/NO)':'','Sale Tax Inclusive (YES/NO)':'','Type (PRODUCT/SERVICE)':'','Category Name':'','Min Stock Level':'','Opening Stock':'','Storage Location':'','Packing':'','Batch Number':'','MFG Date':'','Expiry Date':'','Description':''
     }).map((h:string)=>({wch:Math.max(16,Math.min(34,h.length+4))}));
     XLSX.utils.book_append_sheet(wb, ws, 'Items');
     const info = XLSX.utils.aoa_to_sheet([
@@ -227,6 +228,7 @@ router.get('/', (req: Request, res: Response) => {
       FROM items i LEFT JOIN categories c ON i.categoryId = c.id
       LEFT JOIN units u ON i.unitId = u.id
       LEFT JOIN units su ON i.secondaryUnitId = su.id
+      LEFT JOIN units pu ON i.priceUnitId = pu.id AND pu.firmId = i.firmId
       LEFT JOIN item_companies ic ON i.companyId = ic.id${where}
       ORDER BY ${searchOrder}i.name COLLATE NOCASE ASC, i.id ASC`;
     const items = paginated
@@ -328,26 +330,31 @@ router.post('/', (req: Request, res: Response) => {
       firmId, name, type = 'PRODUCT', itemRole = 'FINISHED_GOOD', hsnCode, itemCode, accessionCode, sku, barcode, description, imageUrl,
       categoryId, companyId, unitId, secondaryUnitId, conversionFactor = 1, priceUnitId,
       mrp = 0, salePrice = 0, salePriceTaxInclusive = 0,
-      saleDiscount = 0, saleDiscountType = 'percentage',
+      saleDiscount = 0, saleDiscountType = 'percentage', maxDiscountPercentage = 100,
       purchasePrice = 0, purchasePriceTaxInclusive = 0,
-      taxRate = '0', openingStock: _requestedOpeningStock = 0, minStockLevel = 0,
+      taxRate = '0', gstTaxCategory = 'TAXABLE', gstSupplyTreatment = 'taxable', openingStock: _requestedOpeningStock = 0, minStockLevel = 0,
       location, batchNumber, expiryDate, packing,
       enableBatchTracking = 0, enableSerialTracking = 0,
       isActive = 1, isFavorite = 0, allowNegativeStock = 0, decimalEnabled = 0
     } = req.body;
 
     if (!firmId || !name) return res.status(400).json({ error: 'firmId and name are required' });
-    // Opening stock is entered only through Opening Stock / Excel import, never Item Creation.
     const normalizedType = String(type || 'PRODUCT').toUpperCase()==='SERVICE' ? 'SERVICE' : 'PRODUCT';
     const effectiveSecondaryUnitId = normalizedType==='SERVICE' ? null : secondaryUnitId;
     const effectiveMinStock = normalizedType==='SERVICE' ? 0 : Number(minStockLevel)||0;
     const effectiveBatchTracking = normalizedType==='SERVICE' ? 0 : (enableBatchTracking ? 1 : 0);
     const effectiveSerialTracking = normalizedType==='SERVICE' ? 0 : (enableSerialTracking ? 1 : 0);
     const openingStock = 0;
+    const normalizedMaxDiscount = Math.min(100, Math.max(0, Number(maxDiscountPercentage ?? 100) || 0));
+    const normalizedSaleDiscount = Math.max(0, Number(saleDiscount) || 0);
+    if (saleDiscountType === 'percentage' && normalizedSaleDiscount > 100) return res.status(400).json({ error: 'Item discount percentage cannot exceed 100%' });
     const manufacturingEnabled = getVisibilitySettings(String(firmId)).manufacturing !== false;
     const effectiveItemRole = manufacturingEnabled && ['RAW_MATERIAL','FINISHED_GOOD'].includes(itemRole) ? itemRole : 'FINISHED_GOOD';
-    const normalizedTaxRate = Number(String(taxRate ?? 0).replace('%','').trim() || 0);
-    if (!Number.isFinite(normalizedTaxRate) || !VALID_GST_SLABS.includes(normalizedTaxRate)) { return res.status(400).json({ error: 'GST rate must be one of 0%, 5% or 18%' }); }
+    const normalizedTaxRate = normalizeGstRate(taxRate);
+    if (normalizedTaxRate === null) return res.status(400).json({ error: 'New items support GST rates 0%, 3%, 5%, 18% and 40%. 12% and 28% are retained for historical records only.' });
+    if (!isGstTaxCategoryCode(gstTaxCategory)) return res.status(400).json({ error: 'Select a valid GST tax category.' });
+    const allowedTreatments = ['taxable','zero_rated','exempt','nil_rated','non_gst','export','sez_without_payment','sez_with_payment','deemed_export','tax_free','stock_transfer'];
+    if (!allowedTreatments.includes(String(gstSupplyTreatment))) return res.status(400).json({ error: 'Invalid GST supply treatment.' });
     const mrpSetting = getModuleSettings(String(firmId), 'items').mrpEnabled;
     const normalizedMrp = mrpSetting ? Number(mrp ?? 0) : 0;
     if (!Number.isFinite(normalizedMrp) || normalizedMrp < 0) return res.status(400).json({ error: 'MRP cannot be negative' });
@@ -363,13 +370,14 @@ router.post('/', (req: Request, res: Response) => {
       const duplicateCode = db.prepare('SELECT id FROM items WHERE firmId=? AND LOWER(TRIM(itemCode))=LOWER(?) AND isActive=1 LIMIT 1').get(firmId, String(itemCode).trim()) as any;
       if (duplicateCode) return res.status(409).json({ error: 'Item code already exists. Use a different item code or enable Allow Duplicate Item Code in Item Settings.' });
     }
-    const allowDuplicateItems = getModuleSettings(String(firmId), 'items').allowDuplicateItems;
+    const itemSettings = getModuleSettings(String(firmId), 'items');
+    const allowDuplicateItems = itemSettings.allowDuplicateItems;
+    const allowDuplicateBarcode = itemSettings.allowDuplicateBarcode;
     const normalizedBarcode = String(barcode || '').trim();
     if (!allowDuplicateItems) {
       const duplicateName = db.prepare("SELECT id FROM items WHERE firmId=? AND isActive=1 AND lower(trim(name))=lower(trim(?)) LIMIT 1").get(firmId, normalizedName) as any;
       if (duplicateName) return res.status(409).json({ error: 'Item name already exists. Enable Allow Duplicate Items in Item Settings to create another item with the same name.' });
     }
-    const allowDuplicateBarcode = getModuleSettings(String(firmId), 'items').allowDuplicateBarcode;
     if (normalizedBarcode && !allowDuplicateBarcode) {
       const duplicateBarcode = db.prepare("SELECT id FROM items WHERE firmId=? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(firmId, normalizedBarcode) as any;
       if (duplicateBarcode) return res.status(409).json({ error: 'Barcode already exists. Disable Allow Duplicate Barcode in Item Settings or enter a different barcode.' });
@@ -388,34 +396,22 @@ router.post('/', (req: Request, res: Response) => {
     db.prepare(`
       INSERT INTO items (id, firmId, name, type, itemRole, hsnCode, itemCode, accessionCode, sku, barcode, description, imageUrl,
         categoryId, companyId, unitId, secondaryUnitId, conversionFactor, priceUnitId,
-        mrp, salePrice, salePriceTaxInclusive, saleDiscount, saleDiscountType,
-        purchasePrice, purchasePriceTaxInclusive, taxRate, openingStock, currentStock,
+        mrp, salePrice, salePriceTaxInclusive, saleDiscount, saleDiscountType, maxDiscountPercentage,
+        purchasePrice, purchasePriceTaxInclusive, taxRate, gstTaxCategory, gstSupplyTreatment, openingStock, currentStock,
         minStockLevel, location, batchNumber, expiryDate, packing,
         enableBatchTracking, enableSerialTracking, isActive, isFavorite, allowNegativeStock, decimalEnabled,
         createdAt, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, firmId, name, normalizedType, effectiveItemRole, hsnCode, itemCode, accessionCode || null, sku || null, normalizedBarcode || null, description, imageUrl,
       categoryId, companyId, unitId, effectiveSecondaryUnitId || null, convFactor, effectivePriceUnitId || null,
       normalizedMrp, salePrice, salePriceTaxInclusive ? 1 : 0,
-      saleDiscount, saleDiscountType, purchasePrice, purchasePriceTaxInclusive ? 1 : 0,
-      normalizedTaxRate, openingStock, openingStock, effectiveMinStock, location, normalizedType==='SERVICE'?null:batchNumber, normalizedType==='SERVICE'?null:expiryDate, packing,
+      normalizedSaleDiscount, saleDiscountType, normalizedMaxDiscount, purchasePrice, purchasePriceTaxInclusive ? 1 : 0,
+      normalizedTaxRate, gstTaxCategory, gstSupplyTreatment, openingStock, openingStock, effectiveMinStock, location, normalizedType==='SERVICE'?null:batchNumber, normalizedType==='SERVICE'?null:expiryDate, packing,
       effectiveBatchTracking, effectiveSerialTracking,
       isActive ? 1 : 0, isFavorite ? 1 : 0, allowNegativeStock ? 1 : 0, decimalEnabled ? 1 : 0, now, now);
 
-    // Opening stock entered while creating an item belongs to the firm's default
-    // store as well as the firm-wide item balance. Otherwise billing from Main
-    // Store sees zero because store-level inventory_stock has no row yet.
-    // Keep other stores untouched; their quantities must be transferred explicitly.
-    const openingQty = Math.max(0, Number(openingStock) || 0);
-    if (openingQty > 0) {
-      const defaultStore: any = db.prepare(
-        "SELECT id FROM godowns WHERE firmId=? AND COALESCE(isActive,1)=1 ORDER BY CASE WHEN LOWER(TRIM(name))='main store' THEN 0 ELSE 1 END, isDefault DESC, name ASC LIMIT 1"
-      ).get(firmId);
-      if (defaultStore?.id) {
-        db.prepare('INSERT INTO inventory_stock(id,firmId,itemId,godownId,quantity,updatedAt) VALUES(?,?,?,?,?,?)')
-          .run(uuidv4(), firmId, id, defaultStore.id, openingQty, now);
-      }
-    }
+    // Opening Stock is entered only through the dedicated Opening Stock workflow.
+    // Ignore legacy item-creation input to prevent stock being applied twice.
 
     const item = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
     res.status(201).json({ success: true, data: item });
@@ -432,8 +428,8 @@ router.put('/:id', (req: Request, res: Response) => {
       name, type, itemRole, hsnCode, itemCode, accessionCode, sku, barcode, description, imageUrl,
       categoryId, companyId, unitId, secondaryUnitId, conversionFactor, priceUnitId,
       mrp, salePrice, salePriceTaxInclusive,
-      saleDiscount, saleDiscountType, purchasePrice, purchasePriceTaxInclusive,
-      taxRate, minStockLevel, location, batchNumber, expiryDate, packing,
+      saleDiscount, saleDiscountType, maxDiscountPercentage, purchasePrice, purchasePriceTaxInclusive,
+      taxRate, gstTaxCategory, gstSupplyTreatment, minStockLevel, location, batchNumber, expiryDate, packing,
       enableBatchTracking, enableSerialTracking, isActive, isFavorite, allowNegativeStock, decimalEnabled
     } = req.body;
 
@@ -455,13 +451,17 @@ router.put('/:id', (req: Request, res: Response) => {
     const manufacturingEnabled = getVisibilitySettings(String(req.body.firmId)).manufacturing !== false;
     const existingItemRole = (db.prepare('SELECT itemRole FROM items WHERE id=? AND firmId=?').get(req.params.id, req.body.firmId) as any)?.itemRole;
     const effectiveItemRole = manufacturingEnabled && ['RAW_MATERIAL','FINISHED_GOOD'].includes(itemRole) ? itemRole : (existingItemRole || 'FINISHED_GOOD');
-    const normalizedTaxRate = Number(String(taxRate ?? 0).replace('%','').trim() || 0);
-    if (!Number.isFinite(normalizedTaxRate) || !VALID_GST_SLABS.includes(normalizedTaxRate)) {
-      return res.status(400).json({ error: 'GST rate must be one of 0%, 5% or 18%' });
-    }
+    const normalizedTaxRate = normalizeGstRate(taxRate, true);
+    if (normalizedTaxRate === null) return res.status(400).json({ error: 'Unsupported GST rate. Historical 12%/28% values may be retained; new rates are 0%, 3%, 5%, 18%, 40%.' });
+    if (gstTaxCategory !== undefined && !isGstTaxCategoryCode(gstTaxCategory)) return res.status(400).json({ error: 'Select a valid GST tax category.' });
+    const allowedTreatments = ['taxable','zero_rated','exempt','nil_rated','non_gst','export','sez_without_payment','sez_with_payment','deemed_export','tax_free','stock_transfer'];
+    if (gstSupplyTreatment !== undefined && !allowedTreatments.includes(String(gstSupplyTreatment))) return res.status(400).json({ error: 'Invalid GST supply treatment.' });
     const existingMrp = Number((db.prepare('SELECT mrp FROM items WHERE id=? AND firmId=?').get(req.params.id, req.body.firmId) as any)?.mrp ?? 0);
     const mrpSetting = getModuleSettings(String(req.body.firmId), 'items').mrpEnabled;
     const normalizedMrp = mrpSetting ? Number(mrp ?? 0) : existingMrp;
+    const normalizedMaxDiscount = Math.min(100, Math.max(0, Number(maxDiscountPercentage ?? 100) || 0));
+    const normalizedSaleDiscount = Math.max(0, Number(saleDiscount) || 0);
+    if (saleDiscountType === 'percentage' && normalizedSaleDiscount > 100) return res.status(400).json({ error: 'Item discount percentage cannot exceed 100%' });
     if (!Number.isFinite(normalizedMrp) || normalizedMrp < 0) return res.status(400).json({ error: 'MRP cannot be negative' });
     const precisionItem = { name: normalizedName, decimalEnabled: decimalEnabled ? 1 : 0 };
     const current:any = db.prepare('SELECT name,openingStock,minStockLevel,unitId,secondaryUnitId,priceUnitId,type FROM items WHERE id=? AND firmId=?').get(req.params.id, req.body.firmId);
@@ -477,13 +477,14 @@ router.put('/:id', (req: Request, res: Response) => {
       const duplicateCode = db.prepare('SELECT id FROM items WHERE firmId=? AND id<>? AND LOWER(TRIM(itemCode))=LOWER(?) AND isActive=1 LIMIT 1').get(req.body.firmId, req.params.id, String(itemCode).trim()) as any;
       if (duplicateCode) return res.status(409).json({ error: 'Item code already exists. Use a different item code or enable Allow Duplicate Item Code in Item Settings.' });
     }
-    const allowDuplicateItems = getModuleSettings(String(req.body.firmId), 'items').allowDuplicateItems;
+    const itemSettings = getModuleSettings(String(req.body.firmId), 'items');
+    const allowDuplicateItems = itemSettings.allowDuplicateItems;
+    const allowDuplicateBarcode = itemSettings.allowDuplicateBarcode;
     const normalizedBarcode = String(barcode || '').trim();
     if (!allowDuplicateItems && String(current?.name || '').trim().toLowerCase() !== normalizedName.toLowerCase()) {
       const duplicateName = db.prepare("SELECT id FROM items WHERE firmId=? AND id<>? AND isActive=1 AND lower(trim(name))=lower(trim(?)) LIMIT 1").get(req.body.firmId, req.params.id, normalizedName) as any;
       if (duplicateName) return res.status(409).json({ error: 'Item name already exists. Enable Allow Duplicate Items in Item Settings to create another item with the same name.' });
     }
-    const allowDuplicateBarcode = getModuleSettings(String(req.body.firmId), 'items').allowDuplicateBarcode;
     if (normalizedBarcode && !allowDuplicateBarcode) {
       const duplicateBarcode = db.prepare("SELECT id FROM items WHERE firmId=? AND id<>? AND lower(trim(COALESCE(barcode,'')))=lower(trim(?)) LIMIT 1").get(req.body.firmId, req.params.id, normalizedBarcode) as any;
       if (duplicateBarcode) return res.status(409).json({ error: 'Barcode already exists. Disable Allow Duplicate Barcode in Item Settings or enter a different barcode.' });
@@ -493,15 +494,15 @@ router.put('/:id', (req: Request, res: Response) => {
       UPDATE items SET name=?, type=?, itemRole=?, hsnCode=?, itemCode=?, accessionCode=?, sku=?, barcode=?, description=?, imageUrl=?,
         categoryId=?, companyId=?, unitId=?, secondaryUnitId=?, conversionFactor=?, priceUnitId=?,
         mrp=?, salePrice=?, salePriceTaxInclusive=?, saleDiscount=?,
-        saleDiscountType=?, purchasePrice=?, purchasePriceTaxInclusive=?, taxRate=?,
+        saleDiscountType=?, maxDiscountPercentage=?, purchasePrice=?, purchasePriceTaxInclusive=?, taxRate=?, gstTaxCategory=?, gstSupplyTreatment=?,
         minStockLevel=?, location=?, batchNumber=?, expiryDate=?, packing=?,
         enableBatchTracking=?, enableSerialTracking=?, isActive=?, isFavorite=?,
         allowNegativeStock=?, decimalEnabled=?, updatedAt=? WHERE id=?
     `).run(name, normalizedType, effectiveItemRole, hsnCode, itemCode, accessionCode || null, sku, normalizedBarcode || null, description, imageUrl,
       categoryId, companyId, unitId, effectiveSecondaryUnitId || null, convFactor, effectivePriceUnitId || null,
       normalizedMrp, salePrice, salePriceTaxInclusive ? 1 : 0,
-      saleDiscount, saleDiscountType, purchasePrice, purchasePriceTaxInclusive ? 1 : 0,
-      normalizedTaxRate, effectiveMinStock, location, normalizedType==='SERVICE'?null:batchNumber, normalizedType==='SERVICE'?null:expiryDate, packing,
+      normalizedSaleDiscount, saleDiscountType, normalizedMaxDiscount, purchasePrice, purchasePriceTaxInclusive ? 1 : 0,
+      normalizedTaxRate, gstTaxCategory || 'TAXABLE', gstSupplyTreatment || 'taxable', effectiveMinStock, location, normalizedType==='SERVICE'?null:batchNumber, normalizedType==='SERVICE'?null:expiryDate, packing,
       effectiveBatchTracking, effectiveSerialTracking,
       isActive ? 1 : 0, isFavorite ? 1 : 0, allowNegativeStock ? 1 : 0, decimalEnabled ? 1 : 0, now, req.params.id);
 
@@ -548,7 +549,7 @@ router.delete('/:id', (req: Request, res: Response) => {
       (SELECT COUNT(*) FROM inventory_batches WHERE itemId=? AND firmId=? AND COALESCE(quantity,0)>0) batchesWithStock,
       (SELECT COUNT(*) FROM inventory_stock WHERE itemId=? AND firmId=? AND ABS(COALESCE(quantity,0))>0.0001) godownStock,
       (SELECT COUNT(*) FROM items WHERE id=? AND firmId=? AND ABS(COALESCE(openingStock,0))>0.0001) openingStock`).get(item.id,firmId,item.id,firmId,item.id,firmId,item.id,firmId,item.id,firmId,item.id,firmId,item.id,firmId) as any;
-    const dependencyCount=Object.values(deps).reduce<number>((sum, value) => sum + Number(value ?? 0), 0);
+    const dependencyCount=Object.values(deps as Record<string, unknown>).reduce<number>((sum, value) => sum + Number(value ?? 0), 0);
     if(dependencyCount>0) return res.status(409).json({error:'Item cannot be deleted because it is linked to transactions, stock, transfers or job-work records.',data:{hasDependencies:true,dependencyCount,dependencies:deps}});
     const changed=db.prepare('UPDATE items SET isActive=0, updatedAt=? WHERE id=? AND firmId=? AND COALESCE(isActive,1)=1').run(new Date().toISOString(),item.id,firmId);
     if(!changed.changes) return res.status(409).json({error:'Item is already inactive.'});

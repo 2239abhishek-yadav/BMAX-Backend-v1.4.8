@@ -42,7 +42,7 @@ function atomicDocumentCreate(handler: (req: Request, res: Response) => void) {
 }
 
 const DUE_DATE_DOCUMENT_TYPES = ['sale_invoice','purchase_invoice','sale_order','purchase_order','delivery_challan','purchase_return','sale_return'];
-const VALID_GST_SLABS = [0, 5, 12, 18, 28];
+const VALID_GST_SLABS = [0, 3, 5, 12, 18, 28, 40]; // 12/28 remain accepted for historical document compatibility
 
 // Batch/expiry details are operational inventory attributes, not order/quotation
 // attributes. They become relevant when an actual invoice/challan/return moves
@@ -123,7 +123,7 @@ function moveDocumentToRecycleBin(req: Request, res: Response) {
 }
 
 function firmTaxConfig(firmId:string){ const f:any=db.prepare('SELECT gstType,vatRate,gstin FROM firms WHERE id=?').get(firmId); const mode=String(f?.gstType||'regular'); return {mode, gstin:String(f?.gstin||'').trim(), enabled:mode==='vat' || (mode==='regular' && !!String(f?.gstin||'').trim()), vatRate:Number(f?.vatRate||5)}; }
-function validateLineTax(firmId:string, rate:number, documentType?:string){ const c=firmTaxConfig(firmId); const salesSide=['sale_invoice','sale_order','sale_return','sale_return_challan','sale_quotation','sale_proforma','delivery_challan'].includes(String(documentType||'')); if(salesSide && c.mode!=='vat' && !c.enabled && rate!==0) throw new Error(c.mode==='composition' ? 'Composition taxpayers cannot collect GST separately; use a Bill of Supply.' : 'Sales GST requires Regular GST mode and a GSTIN. Set the item tax rate to 0% or add the firm GSTIN.'); if(c.mode==='vat'){ if(!Number.isFinite(rate)||rate<0||rate>100) throw new Error('VAT rate must be between 0% and 100%'); return; } if(!VALID_GST_SLABS.includes(rate)) throw new Error('GST rate must be one of 0%, 5%, 12%, 18% or 28%'); }
+function validateLineTax(firmId:string, rate:number, documentType?:string){ const c=firmTaxConfig(firmId); const salesSide=['sale_invoice','sale_order','sale_return','sale_return_challan','sale_quotation','sale_proforma','delivery_challan'].includes(String(documentType||'')); if(salesSide && c.mode!=='vat' && !c.enabled && rate!==0) throw new Error(c.mode==='composition' ? 'Composition taxpayers cannot collect GST separately; use a Bill of Supply.' : 'Sales GST requires Regular GST mode and a GSTIN. Set the item tax rate to 0% or add the firm GSTIN.'); if(c.mode==='vat'){ if(!Number.isFinite(rate)||rate<0||rate>100) throw new Error('VAT rate must be between 0% and 100%'); return; } if(!VALID_GST_SLABS.includes(rate)) throw new Error('GST rate must be one of 0%, 3%, 5%, 12%, 18%, 28% or 40%'); }
 function lineExpiry(item:any): { month:number|null; year:number|null } {
   const parsed=parseExpiryInput(item?.expiryDate);
   const legacy=expiryFromLegacyDate(item?.expiryDate);
@@ -155,17 +155,46 @@ function storeStockDelta(documentType: string, baseQuantity: number, freeQuantit
   return 0;
 }
 
+function ensureStoreStockFromFirmBalance(firmId:string,itemId:string,godownId:string,currentStock:number) {
+  const row:any=db.prepare('SELECT id,quantity FROM inventory_stock WHERE firmId=? AND itemId=? AND godownId=? ORDER BY rowid LIMIT 1').get(firmId,itemId,godownId);
+  const allocated:any=db.prepare('SELECT COALESCE(SUM(quantity),0) AS total FROM inventory_stock WHERE firmId=? AND itemId=?').get(firmId,itemId);
+  // Repair only legacy/unallocated balances. Never move stock already assigned to another store.
+  const allocatedTotal=Number(allocated?.total||0);
+  const unallocatedBalance=Math.max(0,currentStock-allocatedTotal);
+  if (unallocatedBalance > 0.0001) {
+    const now=new Date().toISOString();
+    if(row?.id) db.prepare('UPDATE inventory_stock SET quantity=COALESCE(quantity,0)+?,updatedAt=? WHERE id=?').run(unallocatedBalance,now,row.id);
+    else db.prepare('INSERT INTO inventory_stock(id,firmId,itemId,godownId,quantity,updatedAt) VALUES(?,?,?,?,?,?)').run(uuidv4(),firmId,itemId,godownId,unallocatedBalance,now);
+    return Number(row?.quantity||0)+unallocatedBalance;
+  }
+  return Number(row?.quantity||0);
+}
+
 function validateStockForDocumentLines(firmId: string, documentType: string, items: any[], rawGodownId: string | null = null) {
   const stockDecrease = ['sale_invoice','sale_order','delivery_challan','purchase_return','purchase_return_challan'].includes(documentType);
+  const salesDocument = ['sale_invoice','sale_order','delivery_challan'].includes(documentType);
   const strictReturn = ['purchase_return','purchase_return_challan'].includes(documentType);
   // Purchase returns are always stock-controlled: the global negative-stock
   // setting must never allow returning more stock than is available.
-  if (!stockDecrease || (isNegativeStockAllowed(firmId) && !strictReturn)) return;
+  if (!stockDecrease && !salesDocument) return;
   for (const line of Array.isArray(items) ? items : []) {
     if (!line?.itemId) continue;
-    const dbItem:any = db.prepare('SELECT name,type,currentStock,decimalEnabled FROM items WHERE id=? AND firmId=? AND isActive=1').get(line.itemId, firmId);
+    const dbItem:any = db.prepare('SELECT name,type,currentStock,decimalEnabled,maxDiscountPercentage FROM items WHERE id=? AND firmId=? AND isActive=1').get(line.itemId, firmId);
     if (!dbItem) throw new Error(`Item not found or inactive: ${line.name || line.itemId}`);
     if (String(dbItem.type||'PRODUCT').toUpperCase()==='SERVICE') continue;
+    if (salesDocument) {
+      const maxDiscount = Math.min(100, Math.max(0, Number(dbItem.maxDiscountPercentage ?? 100)));
+      const quantityForDiscount = Math.max(0, Number(line.quantity||0));
+      const grossForDiscount = Math.max(0, Number(line.price||0) * quantityForDiscount);
+      const explicitPct = Number(line.discountPercentage||0);
+      const explicitAmount = Number(line.discountAmount||0);
+      const discountType = String(line.discountType||'').toLowerCase();
+      const typedDiscount = discountType==='percentage' ? Number(line.discount||0) : 0;
+      const typedAmount = discountType==='amount' ? Number(line.discount||0) : 0;
+      const appliedPct = explicitPct > 0 ? explicitPct : (grossForDiscount > 0 && (explicitAmount > 0 || typedAmount > 0) ? (explicitAmount || typedAmount)/grossForDiscount*100 : typedDiscount);
+      if (appliedPct > maxDiscount + 0.0001) throw new Error(`Maximum discount for ${dbItem.name} is ${maxDiscount}%`);
+    }
+    if (!stockDecrease || (isNegativeStockAllowed(firmId) && !strictReturn)) continue;
     assertDocumentItemQuantities(dbItem, line);
     const resolved = resolveLineUnit(firmId, documentType, dbItem, line);
     const qty = Number(resolved.baseQuantity || 0);
@@ -183,8 +212,8 @@ function validateStockForDocumentLines(firmId: string, documentType: string, ite
     }
     const gid = line.godownId || rawGodownId || null;
     if (gid) {
-      const sr:any = db.prepare('SELECT quantity FROM inventory_stock WHERE firmId=? AND itemId=? AND godownId=? LIMIT 1').get(firmId,line.itemId,gid);
-      if (Number(sr?.quantity || 0) - requiredQty < -0.0001) throw new Error(`Insufficient stock for ${dbItem.name || line.name} in selected store. Available: ${Number(sr?.quantity||0)}, Required: ${requiredQty}`);
+      const storeAvailable = ensureStoreStockFromFirmBalance(firmId,String(line.itemId),String(gid),Number(dbItem.currentStock||0));
+      if (storeAvailable - requiredQty < -0.0001) throw new Error(`Insufficient stock for ${dbItem.name || line.name} in selected store. Available: ${storeAvailable}, Required: ${requiredQty}`);
     }
   }
 }
@@ -433,9 +462,9 @@ router.post('/hold', (req: Request, res: Response) => {
     db.prepare(`INSERT INTO documents (${cols.join(',')}) VALUES (${cols.map(()=>'?').join(',')})`).run(...cols.map(k=>docVals[k]));
     const icols=new Set((db.prepare('PRAGMA table_info(document_items)').all() as any[]).map(c=>c.name));
     for(const item of items){
-      const dbItem=item.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type FROM items WHERE id=?').get(item.itemId) as any:null;
+      const dbItem=item.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type,gstTaxCategory,gstSupplyTreatment FROM items WHERE id=?').get(item.itemId) as any:null;
       const resolved=resolveLineUnit(firmId,'sale_invoice',dbItem,item);
-      const vals:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId||null,godownId:item.godownId||b.godownId||null,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolved.unitId,isSecondaryUnit:resolved.isSecondaryUnit,baseQuantity:resolved.baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.batchId||null) : null,batchNumber:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.batchNumber||null) : null,batchBarcode:!isServiceItem(firmId,item.itemId)?(item.batchBarcode||null):null,expiryDate:null,expiryMonth:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).month : null,expiryYear:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).year : null,mfgDate:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.mfgDate||null) : null,packing:isServiceItem(firmId,item.itemId)?null:(item.packing||null),freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
+      const vals:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId||null,godownId:item.godownId||b.godownId||null,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolved.unitId,isSecondaryUnit:resolved.isSecondaryUnit,baseQuantity:resolved.baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,gstTaxCategory:item.gstTaxCategory||dbItem?.gstTaxCategory||null,gstSupplyTreatment:item.gstSupplyTreatment||dbItem?.gstSupplyTreatment||null,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.batchId||null) : null,batchNumber:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.batchNumber||null) : null,batchBarcode:!isServiceItem(firmId,item.itemId)?(item.batchBarcode||null):null,expiryDate:null,expiryMonth:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).month : null,expiryYear:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).year : null,mfgDate:batchDetailsAllowed && !isServiceItem(firmId,item.itemId) ? (item.mfgDate||null) : null,packing:isServiceItem(firmId,item.itemId)?null:(item.packing||null),freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
       const cs=Object.keys(vals).filter(k=>icols.has(k)); db.prepare(`INSERT INTO document_items (${cs.join(',')}) VALUES (${cs.map(()=>'?').join(',')})`).run(...cs.map(k=>vals[k]));
     }
     const doc=db.prepare('SELECT * FROM documents WHERE id=?').get(id) as any; const docItems=db.prepare('SELECT * FROM document_items WHERE documentId=?').all(id);
@@ -571,7 +600,7 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       for (const line of (Array.isArray(items)?items:[])) {
         const sid=String(line?.sourceDocumentId||'').trim(); const sourceItemId=String(line?.sourceDocumentItemId||'').trim();
         if (!sid || !sourceItemId) continue;
-        const item:any=line.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type FROM items WHERE id=? AND firmId=?').get(line.itemId,firmId):null;
+        const item:any=line.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type,gstTaxCategory,gstSupplyTreatment FROM items WHERE id=? AND firmId=?').get(line.itemId,firmId):null;
         const resolved=resolveLineUnit(String(firmId),'purchase_invoice',item,line);
         const key=`${sid}|${sourceItemId}`;
         requestedLines.set(key,(requestedLines.get(key)||0)+Math.max(0,Number(resolved.baseQuantity)||0));
@@ -862,7 +891,7 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       documentDate, documentTime, partyId: normalizedPartyId, partyName: normalizedPartyName, partyType, phone: normalizedPhone, billingAddress,
       shippingAddress, transactionType: normalizedTransactionType, status, stateOfSupply, subtotal, discountAmount,
       discountPercentage, taxAmount, shippingCharges, packagingCharges, adjustment, roundOff,
-      gstSupplyTreatment: ['taxable','zero_rated','exempt','nil_rated','non_gst','reverse_charge','export','sez_with_payment','sez_without_payment'].includes(String(gstSupplyTreatment)) ? String(gstSupplyTreatment) : null,
+      gstSupplyTreatment: ['taxable','zero_rated','exempt','nil_rated','non_gst','reverse_charge','export','sez_with_payment','sez_without_payment','deemed_export','tax_free','stock_transfer'].includes(String(gstSupplyTreatment)) ? String(gstSupplyTreatment) : null,
       gstReverseCharge: gstReverseCharge === true || Number(gstReverseCharge) === 1 ? 1 : 0,
       gstClassificationReviewed: gstClassificationReviewed === true || Number(gstClassificationReviewed) === 1 ? 1 : 0,
       gstLutBondNumber: String(gstLutBondNumber || '').trim() || null, gstLutBondDate: String(gstLutBondDate || '').trim() || null,
@@ -886,7 +915,7 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       );
 
       for (const item of items) {
-        const dbItem = item.itemId ? db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type FROM items WHERE id=? AND firmId=?').get(item.itemId,firmId) as any : null;
+        const dbItem = item.itemId ? db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type,gstTaxCategory,gstSupplyTreatment FROM items WHERE id=? AND firmId=?').get(item.itemId,firmId) as any : null;
         const { baseQuantity, isSecondaryUnit, unitId: resolvedUnitId } = resolveLineUnit(firmId, documentType, dbItem, item);
 
         const itemValues: Record<string, any> = {
@@ -896,7 +925,7 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
           secondaryQuantity: item.secondaryQuantity || 0, secondaryUnitId: item.secondaryUnitId || null, priceUnitId: item.priceUnitId || null,
           price: item.price || 0, discount: item.discount || 0, discountType: item.discountType || 'amount',
           discountPercentage: item.discountPercentage || 0, discountAmount: item.discountAmount || 0,
-          taxRate: item.taxRate || 0, taxAmount: item.taxAmount || 0, amount: item.amount || 0,
+          taxRate: item.taxRate || 0, gstTaxCategory: item.gstTaxCategory || dbItem?.gstTaxCategory || null, gstSupplyTreatment: item.gstSupplyTreatment || dbItem?.gstSupplyTreatment || null, taxAmount: item.taxAmount || 0, amount: item.amount || 0,
           batchId: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? (item.batchId || null) : null,
           batchNumber: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? (item.batchNumber || null) : null,
           batchBarcode: batchDetailsAllowed && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE' ? (item.batchBarcode || null) : null,
@@ -1203,7 +1232,7 @@ router.post('/convert-pending-to-invoice', (req: Request, res: Response) => {
         const allowed=Math.max(0,original-allocatedBefore);
         if(requested<=0) continue;
         if(requested>allowed+0.0001) throw new Error(`Selected quantity for ${srcItem.name||srcItem.itemId} exceeds pending quantity. Allowed: ${allowed}, Selected: ${requested}`);
-        const vals:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolvedUnitId,isSecondaryUnit,baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:(item.secondaryQuantity||0),secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),sourceDocumentId:sourceId,sourceDocumentItemId:sourceItemId,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:null,batchNumber:null,expiryDate:null,expiryMonth:null,expiryYear:null,mfgDate:null,packing:item.packing||null,freeQuantity:0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
+        const vals:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolvedUnitId,isSecondaryUnit,baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:(item.secondaryQuantity||0),secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),sourceDocumentId:sourceId,sourceDocumentItemId:sourceItemId,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,gstTaxCategory:item.gstTaxCategory||dbItem?.gstTaxCategory||null,gstSupplyTreatment:item.gstSupplyTreatment||dbItem?.gstSupplyTreatment||null,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:null,batchNumber:null,expiryDate:null,expiryMonth:null,expiryYear:null,mfgDate:null,packing:item.packing||null,freeQuantity:0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
         const cs=Object.keys(vals).filter(k=>icolsSet.has(k)); db.prepare(`INSERT INTO document_items (${cs.join(',')}) VALUES (${cs.map(()=>'?').join(',')})`).run(...cs.map(k=>vals[k]));
         selectedBySource.set(sourceId,(selectedBySource.get(sourceId)||0)+requested);
         if(item.itemId){ db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=? AND firmId=?').run(requested,now,item.itemId,firmId); }
@@ -1289,7 +1318,7 @@ router.post('/convert-proforma-to-invoice', (req: Request, res: Response) => {
       for(const item of sourceItems){
         const dbItem=item.itemId?db.prepare('SELECT unitId,secondaryUnitId,conversionFactor FROM items WHERE id=?').get(item.itemId) as any:null;
         const resolved=resolveLineUnit(firmId,'sale_invoice',dbItem,item);
-        const v:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolved.unitId,isSecondaryUnit:resolved.isSecondaryUnit,baseQuantity:resolved.baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.batchId||null) : null,batchNumber:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.batchNumber||null) : null,expiryDate:null,expiryMonth:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).month : null,expiryYear:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).year : null,mfgDate:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.mfgDate||null) : null,packing:item.packing||null,freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
+        const v:any={id:uuidv4(),documentId:id,firmId,itemId:item.itemId,name:item.name,description:item.description,hsnCode:item.hsnCode,quantity:item.quantity||0,unit:item.unit,unitId:resolved.unitId,isSecondaryUnit:resolved.isSecondaryUnit,baseQuantity:resolved.baseQuantity,secondaryQuantity:isServiceItem(firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,gstTaxCategory:item.gstTaxCategory||dbItem?.gstTaxCategory||null,gstSupplyTreatment:item.gstSupplyTreatment||dbItem?.gstSupplyTreatment||null,taxAmount:item.taxAmount||0,amount:item.amount||0,batchId:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.batchId||null) : null,batchNumber:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.batchNumber||null) : null,expiryDate:null,expiryMonth:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).month : null,expiryYear:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? lineExpiry(item).year : null,mfgDate:batchDetailsAllowedForUpdate && !isServiceItem(firmId,item.itemId) ? (item.mfgDate||null) : null,packing:item.packing||null,freeQuantity:item.freeQuantity||0,mrp:item.mrp||0,sellingRate:item.sellingRate||0,markup:item.markup||0,createdAt:now,updatedAt:now};
         const cs=Object.keys(v).filter(k=>icols.has(k)); db.prepare(`INSERT INTO document_items (${cs.join(',')}) VALUES (${cs.map(()=>'?').join(',')})`).run(...cs.map(k=>v[k]));
         if(item.itemId && resolved.baseQuantity>0 && !isServiceItem(firmId,item.itemId)){ const qty=Number(resolved.baseQuantity); if(item.batchId) db.prepare('UPDATE inventory_batches SET quantity=quantity-?,updatedAt=? WHERE id=? AND firmId=?').run(qty,now,item.batchId,firmId); db.prepare('UPDATE items SET currentStock=currentStock-?,updatedAt=? WHERE id=?').run(qty,now,item.itemId); }
       }
@@ -1496,7 +1525,7 @@ router.put('/:id' , (req: Request, res: Response) => {
     updateDocumentStmt.run({
       documentDate:resolvedUpdateDocumentDate, documentTime, partyId:normalizedUpdatePartyId, partyName:normalizedUpdatePartyName, partyType, phone:normalizedUpdatePhone,
       billingAddress, shippingAddress, gstRegistrationId:resolvedUpdateGstRegistrationId, godownId:updateGodownId || null, transactionType:normalizedUpdateTransactionType, status, stateOfSupply,
-      gstSupplyTreatment: gstSupplyTreatment === undefined ? (oldDoc?.gstSupplyTreatment || null) : (['taxable','zero_rated','exempt','nil_rated','non_gst','reverse_charge','export','sez_with_payment','sez_without_payment'].includes(String(gstSupplyTreatment)) ? String(gstSupplyTreatment) : null),
+      gstSupplyTreatment: gstSupplyTreatment === undefined ? (oldDoc?.gstSupplyTreatment || null) : (['taxable','zero_rated','exempt','nil_rated','non_gst','reverse_charge','export','sez_with_payment','sez_without_payment','deemed_export','tax_free','stock_transfer'].includes(String(gstSupplyTreatment)) ? String(gstSupplyTreatment) : null),
       gstReverseCharge: gstReverseCharge === undefined ? Number(oldDoc?.gstReverseCharge || 0) : (gstReverseCharge === true || Number(gstReverseCharge) === 1 ? 1 : 0),
       gstClassificationReviewed: gstClassificationReviewed === undefined ? Number(oldDoc?.gstClassificationReviewed || 0) : (gstClassificationReviewed === true || Number(gstClassificationReviewed) === 1 ? 1 : 0),
       gstLutBondNumber: gstLutBondNumber === undefined ? (oldDoc?.gstLutBondNumber || null) : (String(gstLutBondNumber || '').trim() || null), gstLutBondDate: gstLutBondDate === undefined ? (oldDoc?.gstLutBondDate || null) : (String(gstLutBondDate || '').trim() || null),
@@ -1521,7 +1550,7 @@ router.put('/:id' , (req: Request, res: Response) => {
     const updateItemColumns = [
       'id','documentId','firmId','itemId','godownId','name','description','hsnCode','quantity','unit','unitId',
       'isSecondaryUnit','baseQuantity','secondaryQuantity','secondaryUnitId','price','discount','discountType',
-      'discountPercentage','discountAmount','taxRate','taxAmount','amount','batchId','batchNumber','batchBarcode','expiryDate',
+      'discountPercentage','discountAmount','taxRate','gstTaxCategory','gstSupplyTreatment','taxAmount','amount','batchId','batchNumber','batchBarcode','expiryDate',
       'expiryMonth','expiryYear','mfgDate','packing','freeQuantity','mrp','sellingRate','markup','createdAt','updatedAt'
     ].filter(c=>actualUpdateItemColumns.has(c));
     // Use named bindings for modification inserts. This makes the binding contract
@@ -1531,7 +1560,7 @@ router.put('/:id' , (req: Request, res: Response) => {
     const insertItem = db.prepare(`INSERT INTO document_items (${updateItemColumns.join(',')}) VALUES (${updateItemColumns.map(c=>`@${c}`).join(',')})`);
 
     for (const item of items) {
-      const dbItem = item.itemId ? db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type FROM items WHERE id=? AND firmId=?').get(item.itemId,doc.firmId) as any : null;
+      const dbItem = item.itemId ? db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type,gstTaxCategory,gstSupplyTreatment FROM items WHERE id=? AND firmId=?').get(item.itemId,doc.firmId) as any : null;
       const { baseQuantity, isSecondaryUnit, unitId: resolvedUnitId } = resolveLineUnit(doc.firmId, doc.documentType, dbItem, item);
       if (['purchase_return','purchase_return_challan','purchase_challan'].includes(String(doc.documentType))) {
         if (!Number.isFinite(Number(baseQuantity)) || Number(baseQuantity) < 0 || Number(item.freeQuantity || 0) < 0) {
@@ -1542,7 +1571,7 @@ router.put('/:id' , (req: Request, res: Response) => {
       const updateItemValues: Record<string,any> = {
         id:uuidv4(),documentId:req.params.id,firmId:doc.firmId,itemId:item.itemId,godownId:item.godownId || updateGodownId || null,name:item.name,description:item.description,hsnCode:item.hsnCode,
         quantity:item.quantity||0,unit:item.unit,unitId:resolvedUnitId,isSecondaryUnit:isSecondaryUnit,baseQuantity,secondaryQuantity:isServiceItem(doc.firmId,item.itemId)?0:item.secondaryQuantity||0,secondaryUnitId:isServiceItem(doc.firmId,item.itemId)?null:(item.secondaryUnitId||null),priceUnitId:item.priceUnitId||null,
-        price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,taxAmount:item.taxAmount||0,amount:item.amount||0,
+        price:item.price||0,discount:item.discount||0,discountType:item.discountType||'amount',discountPercentage:item.discountPercentage||0,discountAmount:item.discountAmount||0,taxRate:item.taxRate||0,gstTaxCategory:item.gstTaxCategory||dbItem?.gstTaxCategory||null,gstSupplyTreatment:item.gstSupplyTreatment||dbItem?.gstSupplyTreatment||null,taxAmount:item.taxAmount||0,amount:item.amount||0,
         batchId:batchDetailsAllowedForUpdate && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE'?(item.batchId||null):null,
         batchNumber:batchDetailsAllowedForUpdate && String(dbItem?.type||'PRODUCT').toUpperCase()!=='SERVICE'?(item.batchNumber||null):null,
         batchBarcode:batchDetailsAllowedForUpdate && !isServiceItem(doc.firmId,item.itemId)?(item.batchBarcode||null):null,
