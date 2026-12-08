@@ -31,6 +31,9 @@ export function initializeDatabase() {
       name TEXT NOT NULL,
       legalName TEXT,
       phone TEXT,
+      whatsappNumber TEXT,
+      alternateCode TEXT,
+      relationCode TEXT,
       email TEXT,
       address TEXT,
       city TEXT,
@@ -244,6 +247,7 @@ export function initializeDatabase() {
       creditDays INTEGER DEFAULT 0,
       openingBalance REAL DEFAULT 0,
       openingBalanceType TEXT CHECK(openingBalanceType IN ('debit', 'credit')) DEFAULT 'debit',
+      balancingMethod TEXT CHECK(balancingMethod IN ('bill_by_bill', 'on_account')) DEFAULT 'bill_by_bill',
       loyaltyPoints INTEGER DEFAULT 0,
       isActive INTEGER DEFAULT 1,
       createdAt TEXT NOT NULL,
@@ -1085,6 +1089,11 @@ export function initializeDatabase() {
     if (!partyCols.includes('partyKind')) db.exec("ALTER TABLE parties ADD COLUMN partyKind TEXT DEFAULT 'B2B'");
     if (!partyCols.includes('partyCode')) db.exec('ALTER TABLE parties ADD COLUMN partyCode TEXT');
     if (!partyCols.includes('creditDays')) db.exec('ALTER TABLE parties ADD COLUMN creditDays INTEGER DEFAULT 0');
+    if (!partyCols.includes('assignedRateKey')) db.exec('ALTER TABLE parties ADD COLUMN assignedRateKey TEXT');
+    if (!partyCols.includes('whatsappNumber')) db.exec('ALTER TABLE parties ADD COLUMN whatsappNumber TEXT');
+    if (!partyCols.includes('alternateCode')) db.exec('ALTER TABLE parties ADD COLUMN alternateCode TEXT');
+    if (!partyCols.includes('relationCode')) db.exec('ALTER TABLE parties ADD COLUMN relationCode TEXT');
+    if (!partyCols.includes('balancingMethod')) db.exec("ALTER TABLE parties ADD COLUMN balancingMethod TEXT DEFAULT 'bill_by_bill'");
     const firms = db.prepare('SELECT id FROM firms').all() as any[];
     for (const firm of firms) {
       let b2b = 0, b2c = 0;
@@ -1263,7 +1272,8 @@ export function initializeDatabase() {
       discount1:'REAL DEFAULT 0',
       volumeDiscount:'REAL DEFAULT 0',
       maxDiscountPercentage:'REAL DEFAULT 100',
-      mfgDate:'TEXT'
+      mfgDate:'TEXT',
+      customRatesJson:"TEXT NOT NULL DEFAULT '{}'"
     };
     for (const [col,type] of Object.entries(itemAdditions)) {
       if (!itemCols.has(col)) db.exec(`ALTER TABLE items ADD COLUMN ${col} ${type}`);

@@ -1493,32 +1493,50 @@ router.get('/party-outstanding', (req: Request, res: Response) => {
     if(!['customer','supplier'].includes(partyType)) return res.status(400).json({error:'partyType must be customer or supplier'});
 
     const today=new Date().toISOString().slice(0,10);
-    const documentType=partyType==='customer'?'sale_invoice':'purchase_invoice';
-    const base=`d.firmId=? AND d.documentType=? AND d.balanceAmount>0.000001 AND d.isDeleted=0 AND d.status NOT IN ('hold','draft','cancelled')`;
+    const invoiceType=partyType==='customer'?'sale_invoice':'purchase_invoice';
+    const returnType=partyType==='customer'?'sale_return':'purchase_return';
+    const base=`d.firmId=? AND d.documentType IN (?,?) AND d.isDeleted=0 AND d.status NOT IN ('hold','draft','cancelled')`;
 
     if(partyId || partyName){
       const whereParty = partyId
         ? `(CAST(d.partyId AS TEXT)=? OR (d.partyId IS NULL AND LOWER(TRIM(COALESCE(d.partyName,'')))=LOWER(TRIM(?))))`
         : `LOWER(TRIM(COALESCE(d.partyName,'')))=LOWER(TRIM(?))`;
-      const ps:any[]=[firmId,documentType];
+      const ps:any[]=[firmId,invoiceType,returnType];
       if(partyId) ps.push(partyId,partyName); else ps.push(partyName);
       const q=`SELECT d.id,d.partyId,d.partyName,d.partyType,d.documentType,d.documentNumber,d.documentDate,d.dueDate,
         COALESCE(d.total,0) invoiceValue,COALESCE(d.paidAmount,0) receivedAmount,
-        COALESCE(d.adjustment,0) adjustmentAmount,COALESCE(d.balanceAmount,0) outstandingAmount
+        COALESCE(d.adjustment,0) adjustmentAmount,COALESCE(d.balanceAmount,0) outstandingAmount,
+        d.referenceDocumentId,d.createdAt
         FROM documents d WHERE ${base} AND ${whereParty}
         ORDER BY d.documentDate ASC,d.createdAt ASC,d.id ASC`;
-      const rows:any[]=db.prepare(q).all(...ps).map((r:any)=>{
+      const sourceRows:any[]=db.prepare(q).all(...ps);
+      const rows=sourceRows.map((r:any)=>{
+        const isReturn=r.documentType===returnType;
         const due=String(r.dueDate||'');
         const doc=String(r.documentDate||'');
-        const bal=Math.max(0,Number(r.outstandingAmount||0));
-        const overdue=!!due && due<today && bal>0;
+        const open=Math.max(0,Number(r.outstandingAmount||0));
+        const overdue=!isReturn && !!due && due<today && open>0;
         const ageDays=doc?Math.max(0,Math.floor((Date.parse(today)-Date.parse(doc))/86400000)):0;
-        const overdueDays=overdue?Math.max(0,Math.floor((Date.parse(today)-Date.parse(due))/86400000)):0;
-        const invoiceType=documentType==='sale_invoice'?'Sales Invoice':'Purchase Invoice';
-        return {...r,invoiceType,netDue:bal,overdueAmount:overdue?bal:0,ageDays,overdueDays,statusLabel:overdue?'Overdue':'Current'};
+        const source=r.referenceDocumentId?db.prepare('SELECT documentNumber FROM documents WHERE id=? AND firmId=?').get(r.referenceDocumentId,firmId) as any:null;
+        const signedOpen=isReturn?-open:open;
+        return {
+          ...r,
+          invoiceType:isReturn?(partyType==='customer'?'Sales Return / Credit Note':'Purchase Return / Debit Note'):(partyType==='customer'?'Sales Invoice':'Purchase Invoice'),
+          reference:source?.documentNumber?`Against ${source.documentNumber}`:'',
+          rowType:isReturn?'return_adjustment':'invoice',
+          invoiceValue:isReturn?0:Number(r.invoiceValue||0),
+          receivedAmount:isReturn?0:Number(r.receivedAmount||0),
+          adjustmentAmount:Number(r.adjustmentAmount||0)+(isReturn?open:0),
+          outstandingAmount:signedOpen,
+          netDue:signedOpen,
+          overdueAmount:overdue?open:0,
+          ageDays,
+          overdueDays:overdue?Math.max(0,Math.floor((Date.parse(today)-Date.parse(due))/86400000)):0,
+          statusLabel:isReturn?'Credit adjustment':(overdue?'Overdue':'Current')
+        };
       });
       const summary=rows.reduce((a:any,r:any)=>{
-        a.invoiceCount+=1;
+        a.invoiceCount+=r.rowType==='invoice'?1:0;
         a.invoiceValue+=Number(r.invoiceValue||0);
         a.receivedAmount+=Number(r.receivedAmount||0);
         a.adjustmentAmount+=Number(r.adjustmentAmount||0);
@@ -1526,24 +1544,25 @@ router.get('/party-outstanding', (req: Request, res: Response) => {
         a.overdueAmount+=Number(r.overdueAmount||0);
         return a;
       },{invoiceCount:0,invoiceValue:0,receivedAmount:0,adjustmentAmount:0,outstandingAmount:0,overdueAmount:0});
-      const canonicalPartyName=rows[0]?.partyName||partyName;
+      const canonicalPartyName=rows.find((r:any)=>r.partyName)?.partyName||partyName;
       return res.json({success:true,data:{partyId,partyType,partyName:canonicalPartyName,summary,rows}});
     }
 
-    const q=`SELECT d.partyId,d.partyName,d.dueDate,COALESCE(d.balanceAmount,0) balanceAmount
+    const q=`SELECT d.partyId,d.partyName,d.documentType,d.dueDate,COALESCE(d.balanceAmount,0) balanceAmount
       FROM documents d WHERE ${base}`;
-    const docs:any[]=db.prepare(q).all(firmId,documentType);
+    const docs:any[]=db.prepare(q).all(firmId,invoiceType,returnType);
     const grouped:Record<string,any>={};
     for(const d of docs){
       const partyKey=d.partyId?`id:${String(d.partyId)}`:`name:${String(d.partyName||'').trim().toLowerCase()}`;
       if(!grouped[partyKey]) grouped[partyKey]={partyId:d.partyId||null,partyName:d.partyName||'—',outstanding:0,overdueOutstanding:0};
-      const bal=Math.max(0,Number(d.balanceAmount||0));
-      grouped[partyKey].outstanding+=bal;
-      if(String(d.dueDate||'') && String(d.dueDate)<today) grouped[partyKey].overdueOutstanding+=bal;
+      const open=Math.max(0,Number(d.balanceAmount||0));
+      const sign=d.documentType===returnType?-1:1;
+      grouped[partyKey].outstanding+=sign*open;
+      if(sign>0 && String(d.dueDate||'') && String(d.dueDate)<today) grouped[partyKey].overdueOutstanding+=open;
     }
     const rows=Object.values(grouped)
       .filter((r:any)=>Number(r.outstanding)>0.000001)
-      .map((r:any)=>({...r,outstanding:Number(r.outstanding.toFixed(2)),overdueOutstanding:Number(r.overdueOutstanding.toFixed(2))}))
+      .map((r:any)=>({...r,outstanding:Number(r.outstanding.toFixed(2)),overdueOutstanding:Number(Math.max(0,r.overdueOutstanding).toFixed(2))}))
       .sort((x:any,y:any)=>y.outstanding-x.outstanding);
     const totals=rows.reduce((a:any,r:any)=>({outstanding:a.outstanding+Number(r.outstanding||0),overdueOutstanding:a.overdueOutstanding+Number(r.overdueOutstanding||0)}),{outstanding:0,overdueOutstanding:0});
     return res.json({success:true,data:{rows,totals}});

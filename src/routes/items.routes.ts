@@ -11,6 +11,13 @@ import * as XLSX from 'xlsx';
 import { isGstTaxCategoryCode, normalizeGstRate } from '../lib/gst-tax-categories';
 
 const router = Router();
+const normalizeCustomRates = (value:any) => {
+  let parsed:any = value;
+  if (typeof value === 'string') { try { parsed = JSON.parse(value || '{}'); } catch { parsed = {}; } }
+  const out:Record<string,number> = {};
+  for (const key of ['A','B','C','D','E','F','G','H']) { const n=Number(parsed?.[key]); if (Number.isFinite(n) && n >= 0) out[key]=n; }
+  return JSON.stringify(out);
+};
 const uploadRoot = process.env.UPLOADS_DIR || path.join(process.env.DB_PATH || path.join(process.cwd(), 'data'), 'uploads');
 const itemImageDir = path.join(uploadRoot, 'items');
 if (!fs.existsSync(itemImageDir)) fs.mkdirSync(itemImageDir, { recursive: true });
@@ -97,7 +104,10 @@ router.get('/', (req: Request, res: Response) => {
     let where = ' WHERE i.firmId = ?';
     let params: any[] = [firmId];
     if (type) { where += ' AND i.type = ?'; params.push(type); }
-    if (categoryId) { where += ' AND i.categoryId = ?'; params.push(categoryId); }
+    const categoryIdsRaw = String(req.query.categoryIds || '').trim();
+    const categoryIds = categoryIdsRaw ? [...new Set(categoryIdsRaw.split(',').map((v:string)=>v.trim()).filter(Boolean))].slice(0,100) : [];
+    if (categoryIds.length) { where += ` AND i.categoryId IN (${categoryIds.map(()=>'?').join(',')})`; params.push(...categoryIds); }
+    else if (categoryId) { where += ' AND i.categoryId = ?'; params.push(categoryId); }
     if (companyId) { where += ' AND i.companyId = ?'; params.push(companyId); }
     // Soft-deleted items must disappear from every normal selector/list by default.
     // Explicit active=false is reserved for inactive-item views; active=all is an audited admin opt-in.
@@ -335,7 +345,7 @@ router.post('/', (req: Request, res: Response) => {
       taxRate = '0', gstTaxCategory = 'TAXABLE', gstSupplyTreatment = 'taxable', openingStock: _requestedOpeningStock = 0, minStockLevel = 0,
       location, batchNumber, expiryDate, packing,
       enableBatchTracking = 0, enableSerialTracking = 0,
-      isActive = 1, isFavorite = 0, allowNegativeStock = 0, decimalEnabled = 0
+      isActive = 1, isFavorite = 0, allowNegativeStock = 0, decimalEnabled = 0, customRatesJson = '{}'
     } = req.body;
 
     if (!firmId || !name) return res.status(400).json({ error: 'firmId and name are required' });
@@ -399,16 +409,16 @@ router.post('/', (req: Request, res: Response) => {
         mrp, salePrice, salePriceTaxInclusive, saleDiscount, saleDiscountType, maxDiscountPercentage,
         purchasePrice, purchasePriceTaxInclusive, taxRate, gstTaxCategory, gstSupplyTreatment, openingStock, currentStock,
         minStockLevel, location, batchNumber, expiryDate, packing,
-        enableBatchTracking, enableSerialTracking, isActive, isFavorite, allowNegativeStock, decimalEnabled,
+        enableBatchTracking, enableSerialTracking, isActive, isFavorite, allowNegativeStock, decimalEnabled, customRatesJson,
         createdAt, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, firmId, name, normalizedType, effectiveItemRole, hsnCode, itemCode, accessionCode || null, sku || null, normalizedBarcode || null, description, imageUrl,
       categoryId, companyId, unitId, effectiveSecondaryUnitId || null, convFactor, effectivePriceUnitId || null,
       normalizedMrp, salePrice, salePriceTaxInclusive ? 1 : 0,
       normalizedSaleDiscount, saleDiscountType, normalizedMaxDiscount, purchasePrice, purchasePriceTaxInclusive ? 1 : 0,
       normalizedTaxRate, gstTaxCategory, gstSupplyTreatment, openingStock, openingStock, effectiveMinStock, location, normalizedType==='SERVICE'?null:batchNumber, normalizedType==='SERVICE'?null:expiryDate, packing,
       effectiveBatchTracking, effectiveSerialTracking,
-      isActive ? 1 : 0, isFavorite ? 1 : 0, allowNegativeStock ? 1 : 0, decimalEnabled ? 1 : 0, now, now);
+      isActive ? 1 : 0, isFavorite ? 1 : 0, allowNegativeStock ? 1 : 0, decimalEnabled ? 1 : 0, normalizeCustomRates(customRatesJson), now, now);
 
     // Opening Stock is entered only through the dedicated Opening Stock workflow.
     // Ignore legacy item-creation input to prevent stock being applied twice.
@@ -430,7 +440,7 @@ router.put('/:id', (req: Request, res: Response) => {
       mrp, salePrice, salePriceTaxInclusive,
       saleDiscount, saleDiscountType, maxDiscountPercentage, purchasePrice, purchasePriceTaxInclusive,
       taxRate, gstTaxCategory, gstSupplyTreatment, minStockLevel, location, batchNumber, expiryDate, packing,
-      enableBatchTracking, enableSerialTracking, isActive, isFavorite, allowNegativeStock, decimalEnabled
+      enableBatchTracking, enableSerialTracking, isActive, isFavorite, allowNegativeStock, decimalEnabled, customRatesJson
     } = req.body;
 
     const currentTypeRow:any=db.prepare('SELECT type,currentStock FROM items WHERE id=? AND firmId=?').get(req.params.id,req.body.firmId);
@@ -497,14 +507,14 @@ router.put('/:id', (req: Request, res: Response) => {
         saleDiscountType=?, maxDiscountPercentage=?, purchasePrice=?, purchasePriceTaxInclusive=?, taxRate=?, gstTaxCategory=?, gstSupplyTreatment=?,
         minStockLevel=?, location=?, batchNumber=?, expiryDate=?, packing=?,
         enableBatchTracking=?, enableSerialTracking=?, isActive=?, isFavorite=?,
-        allowNegativeStock=?, decimalEnabled=?, updatedAt=? WHERE id=?
+        allowNegativeStock=?, decimalEnabled=?, customRatesJson=?, updatedAt=? WHERE id=?
     `).run(name, normalizedType, effectiveItemRole, hsnCode, itemCode, accessionCode || null, sku, normalizedBarcode || null, description, imageUrl,
       categoryId, companyId, unitId, effectiveSecondaryUnitId || null, convFactor, effectivePriceUnitId || null,
       normalizedMrp, salePrice, salePriceTaxInclusive ? 1 : 0,
       normalizedSaleDiscount, saleDiscountType, normalizedMaxDiscount, purchasePrice, purchasePriceTaxInclusive ? 1 : 0,
       normalizedTaxRate, gstTaxCategory || 'TAXABLE', gstSupplyTreatment || 'taxable', effectiveMinStock, location, normalizedType==='SERVICE'?null:batchNumber, normalizedType==='SERVICE'?null:expiryDate, packing,
       effectiveBatchTracking, effectiveSerialTracking,
-      isActive ? 1 : 0, isFavorite ? 1 : 0, allowNegativeStock ? 1 : 0, decimalEnabled ? 1 : 0, now, req.params.id);
+      isActive ? 1 : 0, isFavorite ? 1 : 0, allowNegativeStock ? 1 : 0, decimalEnabled ? 1 : 0, normalizeCustomRates(customRatesJson ?? (db.prepare('SELECT customRatesJson FROM items WHERE id=? AND firmId=?').get(req.params.id, req.body.firmId) as any)?.customRatesJson), now, req.params.id);
 
     const item = db.prepare('SELECT * FROM items WHERE id = ?').get(req.params.id);
     res.json({ success: true, data: item });
