@@ -108,15 +108,16 @@ router.put('/:firmId', (req: Request, res: Response) => {
 });
 
 
-// ── AI Import feature toggle ─────────────────────────────────────────────────
-// This setting controls invoice/product-list import. Provider credentials remain server-side.
+// ── Local OCR Import feature toggle ─────────────────────────────────────────
+// This setting only enables/disables the local OCR workflow. No provider, API key,
+// or remote OCR endpoint is configured or called from this feature.
 router.get('/:firmId/ai', (req: Request, res: Response) => {
   try {
     const rows = db.prepare("SELECT settingKey, settingValue FROM firm_settings WHERE firmId = ? AND settingType = 'ai'").all(req.params.firmId) as any[];
     const cfg: any = Object.fromEntries(rows.map((r:any) => [r.settingKey, r.settingValue]));
     // Remove obsolete cloud-AI credentials/configuration from earlier versions.
     db.prepare("DELETE FROM firm_settings WHERE firmId = ? AND settingType = 'ai' AND settingKey IN ('apiKey','provider','model')").run(req.params.firmId);
-    res.json({ success:true, data:{ enabled: cfg.enabled === undefined ? true : String(cfg.enabled) !== 'false', engine:'ai-import' } });
+    res.json({ success:true, data:{ enabled: cfg.enabled === undefined ? true : String(cfg.enabled) !== 'false', engine:'tesseract.js-local' } });
   } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
 });
 
@@ -130,7 +131,7 @@ router.put('/:firmId/ai', (req: Request, res: Response) => {
     else db.prepare("INSERT INTO firm_settings (id, firmId, settingType, settingKey, settingValue, updatedAt) VALUES (?, ?, 'ai', 'enabled', ?, ?)").run(uuidv4(), firmId, enabled ? 'true' : 'false', now);
     // Delete legacy cloud provider settings and any previously saved API key.
     db.prepare("DELETE FROM firm_settings WHERE firmId = ? AND settingType = 'ai' AND settingKey IN ('apiKey','provider','model')").run(firmId);
-    res.json({ success:true, data:{ enabled, engine:'ai-import' } });
+    res.json({ success:true, data:{ enabled, engine:'tesseract.js-local' } });
   } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
 });
 
@@ -395,7 +396,7 @@ router.put('/:firmId/modules/:moduleKey', (req: Request, res: Response) => {
     const now = new Date().toISOString();
     const { firmId, moduleKey } = req.params;
     const { multiSeriesEnabled, unitsEnabled, itemDiscountEnabled, billDiscountEnabled,
-      packingEnabled, batchEnabled, expiryEnabled, mfgDateEnabled, freeQuantityEnabled, mrpEnabled, sellingRateEnabled, purchaseRateEnabled, discountPercentageEnabled, discountAmountEnabled, unit1Enabled, unit2Enabled, hsnEnabled, serialNumberEnabled, itemNameEnabled, barcodeEnabled, netAmountEnabled, netRateEnabled, gstPercentageEnabled, printBarcodeAfterPurchase, allowDuplicateItemCode, allowDuplicateItems, allowDuplicateBarcode, allowNegativeStock, gstPriceMode, counterBillingRateMode, barcodeBillingEnabled, lastFiveTransactionsEnabled, notesDescriptionEnabled, transactionSidebarCollapsed, priceUnitBasisEnabled, priceUnitBasis } = req.body;
+      packingEnabled, batchEnabled, expiryEnabled, mfgDateEnabled, freeQuantityEnabled, mrpEnabled, sellingRateEnabled, purchaseRateEnabled, discountPercentageEnabled, discountAmountEnabled, unit1Enabled, unit2Enabled, hsnEnabled, serialNumberEnabled, itemNameEnabled, barcodeEnabled, netAmountEnabled, netRateEnabled, gstPercentageEnabled, printBarcodeAfterPurchase, allowDuplicateItemCode, allowDuplicateItems, allowDuplicateBarcode, allowNegativeStock, gstPriceMode, barcodeBillingEnabled, lastFiveTransactionsEnabled, notesDescriptionEnabled, transactionSidebarCollapsed, priceUnitBasisEnabled, priceUnitBasis } = req.body;
 
     // Retire legacy quantity/purchase-unit selector settings. The canonical model is Unit 1 + Unit 2.
     db.prepare("DELETE FROM firm_settings WHERE firmId = ? AND settingType = ? AND settingKey IN ('quantity1Enabled','quantity2Enabled','purchaseUnitMode','purchaseRateUnit')").run(firmId, moduleKey);
@@ -444,10 +445,6 @@ router.put('/:firmId/modules/:moduleKey', (req: Request, res: Response) => {
     if (gstPriceMode !== undefined && documentModuleKeys.has(moduleKey)) {
       if (!['exclusive','inclusive'].includes(String(gstPriceMode))) return res.status(400).json({error:'gstPriceMode must be exclusive or inclusive'});
       upsert('gstPriceMode', String(gstPriceMode));
-    }
-    if (counterBillingRateMode !== undefined && moduleKey === 'counter_sale') {
-      if (!['sale','mrp','purchase'].includes(String(counterBillingRateMode))) return res.status(400).json({error:'counterBillingRateMode must be sale, mrp or purchase'});
-      upsert('counterBillingRateMode', String(counterBillingRateMode));
     }
     for (const [key,value] of Object.entries({packingEnabled,batchEnabled,expiryEnabled,mfgDateEnabled,freeQuantityEnabled,mrpEnabled,sellingRateEnabled,allowNegativeStock})) {
       if (value !== undefined) {

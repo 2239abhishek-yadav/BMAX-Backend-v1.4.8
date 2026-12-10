@@ -1,5 +1,3 @@
-import { initializeEventArchitecture } from './event-architecture';
-import { initializeOfflineFirst } from './offline-first';
 import { getDeviceIdentity } from './device';
 
 export const SYNC_TABLES = [
@@ -112,12 +110,6 @@ export function initializeSyncSchema(db: any) {
       createdAt TEXT NOT NULL,
       updatedAt TEXT NOT NULL
     );
-    -- Required by the cloud-sync queue, backup snapshots, and the indexes below.
-    -- Keep this table aligned with the desktop/backend schema.
-    CREATE TABLE IF NOT EXISTS sync_cloud_outbox (
-      changeId TEXT PRIMARY KEY,
-      createdAt TEXT NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS sync_runtime (
       id INTEGER PRIMARY KEY CHECK(id=1),
       suppressTriggers INTEGER NOT NULL DEFAULT 0,
@@ -126,26 +118,7 @@ export function initializeSyncSchema(db: any) {
     INSERT OR IGNORE INTO sync_runtime(id,suppressTriggers) VALUES(1,0);
   `);
 
-  initializeEventArchitecture(db);
-  initializeOfflineFirst(db);
-
-  // Hot-path indexes for bounded incremental delivery and recovery. These are
-  // additive and safe for existing installations.
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_sync_changes_firm_version_device
-      ON sync_changes(firmId,version,deviceId);
-    CREATE INDEX IF NOT EXISTS idx_sync_cloud_outbox_firm_created
-      ON sync_cloud_outbox(createdAt,changeId);
-    CREATE INDEX IF NOT EXISTS idx_sync_queue_target_ready
-      ON sync_queue(target,status,nextRetryAt,createdAt);
-  `);
-
   const identity = getDeviceIdentity();
-  // Keep local pending changes discoverable by cloud-sync recovery and backup.
-  db.exec(`CREATE TRIGGER IF NOT EXISTS trg_sync_cloud_outbox_ai AFTER INSERT ON sync_changes
-    WHEN NEW.deviceId='${identity.deviceId}' AND NEW.syncStatus='PENDING' AND NEW.firmId IS NOT NULL
-    BEGIN INSERT OR IGNORE INTO sync_cloud_outbox(changeId,createdAt) VALUES(NEW.changeId,datetime('now')); END;`);
-
   const now = new Date().toISOString();
   db.prepare(`INSERT INTO sync_devices (id,deviceId,deviceName,installationId,status,createdAt,updatedAt)
     VALUES (?,?,?,?,?,?,?) ON CONFLICT(deviceId) DO UPDATE SET deviceName=excluded.deviceName,installationId=excluded.installationId,updatedAt=excluded.updatedAt`).run(

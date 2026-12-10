@@ -1,6 +1,6 @@
 {
   "name": "bmax-backend",
-  "version": "1.4.13",
+  "version": "1.4.12",
   "description": "B-MAX Backend Server",
   "main": "dist/server.js",
   "scripts": {
@@ -22,8 +22,7 @@
     "jspdf-autotable": "5.0.8",
     "xlsx": "npm:@e965/xlsx@0.20.3",
     "qrcode": "^1.5.3",
-    "nodemailer": "10.3.1",
-    "ws": "^8.18.3"
+    "nodemailer": "10.3.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.8",
@@ -33,8 +32,7 @@
     "@types/node": "^22.15.0",
     "typescript": "^5.3.3",
     "@types/nodemailer": "8.0.2",
-    "tsx": "4.23.15",
-    "@types/ws": "^8.18.1"
+    "tsx": "4.23.15"
   },
   "overrides": {
     "tar": "7.5.22",

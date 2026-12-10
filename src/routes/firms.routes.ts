@@ -54,11 +54,11 @@ router.post('/', async (req: Request, res: Response) => {
     const id = uuidv4();
     let {
       name, legalName, tradeName, phone, alternatePhone, email, alternateEmail, address, city, state, pincode, country,
-      gstin, gstType = 'regular', sezType, lutNumber, lutValidFrom, lutValidTo, vatRate = 5, pan, tan, currency, financialYear, invoicePrefix, logoUrl, foodLicenseNumber, dlNumber
+      gstin, gstType = 'regular', vatRate = 5, pan, tan, currency, financialYear, invoicePrefix, logoUrl, foodLicenseNumber, dlNumber
     } = req.body;
 
     if (!String(state||'').trim()) return res.status(400).json({ error: 'State is required' });
-    gstType = ['regular','regular_sez','composition','vat','none'].includes(String(gstType)) ? String(gstType) : 'regular';
+    gstType = ['regular','composition','vat','none'].includes(String(gstType)) ? String(gstType) : 'regular';
     vatRate = Math.max(0, Math.min(100, Number(vatRate) || 0));
     if (gstType === 'vat' || gstType === 'none') gstin = null;
 
@@ -79,10 +79,10 @@ router.post('/', async (req: Request, res: Response) => {
     const createFirm = db.transaction(() => {
       db.prepare(`
         INSERT INTO firms (id, name, legalName, tradeName, phone, alternatePhone, email, alternateEmail, address, city, state, pincode, country,
-          gstin, gstType, sezType, lutNumber, lutValidFrom, lutValidTo, vatRate, pan, tan, currency, financialYear, invoicePrefix, logoUrl, foodLicenseNumber, dlNumber, invoiceNumber, createdAt, updatedAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          gstin, gstType, vatRate, pan, tan, currency, financialYear, invoicePrefix, logoUrl, foodLicenseNumber, dlNumber, invoiceNumber, createdAt, updatedAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
       `).run(id, name, legalName, tradeName || null, phone, alternatePhone || null, email, alternateEmail || null, address, city, state, pincode, country || 'India',
-        gstin, gstType, sezType || null, lutNumber || null, lutValidFrom || null, lutValidTo || null, vatRate, pan, tan, currency || 'INR', financialYear || '2024-25', invoicePrefix || 'INV', logoUrl || null, foodLicenseNumber || null, dlNumber || null, now, now);
+        gstin, gstType, vatRate, pan, tan, currency || 'INR', financialYear || '2024-25', invoicePrefix || 'INV', logoUrl || null, foodLicenseNumber || null, dlNumber || null, now, now);
     });
     createFirm();
 
@@ -124,10 +124,10 @@ router.put('/:id', (req: Request, res: Response) => {
     const now = new Date().toISOString();
     let {
       name, legalName, tradeName, phone, alternatePhone, email, alternateEmail, address, city, state, pincode, country,
-      gstin, gstType = 'regular', sezType, lutNumber, lutValidFrom, lutValidTo, vatRate = 5, pan, tan, currency, financialYear, invoicePrefix, logoUrl, foodLicenseNumber, dlNumber
+      gstin, gstType = 'regular', vatRate = 5, pan, tan, currency, financialYear, invoicePrefix, logoUrl, foodLicenseNumber, dlNumber
     } = req.body;
     if (!String(state||'').trim()) return res.status(400).json({ error: 'State is required' });
-    gstType = ['regular','regular_sez','composition','vat','none'].includes(String(gstType)) ? String(gstType) : 'regular';
+    gstType = ['regular','composition','vat','none'].includes(String(gstType)) ? String(gstType) : 'regular';
     vatRate = Math.max(0, Math.min(100, Number(vatRate) || 0));
     if (gstType === 'vat' || gstType === 'none') gstin = null;
 
@@ -148,10 +148,10 @@ router.put('/:id', (req: Request, res: Response) => {
 
     db.prepare(`
       UPDATE firms SET name=?, legalName=?, tradeName=?, phone=?, alternatePhone=?, email=?, alternateEmail=?, address=?, city=?, state=?,
-        pincode=?, country=?, gstin=?, gstType=?, sezType=?, lutNumber=?, lutValidFrom=?, lutValidTo=?, vatRate=?, pan=?, tan=?, currency=?, financialYear=?, invoicePrefix=?,
+        pincode=?, country=?, gstin=?, gstType=?, vatRate=?, pan=?, tan=?, currency=?, financialYear=?, invoicePrefix=?,
         logoUrl=?, foodLicenseNumber=?, dlNumber=?, updatedAt=? WHERE id=?
     `).run(name, legalName, tradeName || null, phone, alternatePhone || null, email, alternateEmail || null, address, city, state, pincode, country || 'India',
-      gstin, gstType, sezType || null, lutNumber || null, lutValidFrom || null, lutValidTo || null, vatRate, pan, tan, currency || 'INR', financialYear || '2024-25', invoicePrefix || 'INV', logoUrl || null, foodLicenseNumber || null, dlNumber || null, now, firmId);
+      gstin, gstType, vatRate, pan, tan, currency || 'INR', financialYear || '2024-25', invoicePrefix || 'INV', logoUrl || null, foodLicenseNumber || null, dlNumber || null, now, firmId);
 
     const firm = db.prepare('SELECT * FROM firms WHERE id = ?').get(firmId);
     res.json({ success: true, data: firm });

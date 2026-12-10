@@ -32,7 +32,7 @@ function ensureColumn(table: string, column: string, definition: string) {
   if (!columns.some((c: any) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
-export function ensureSchema() {
+function ensureSchema() {
   db.exec(`
     CREATE TABLE IF NOT EXISTS physical_stock_sessions (
       id TEXT PRIMARY KEY, firmId TEXT NOT NULL, godownId TEXT, sessionDate TEXT NOT NULL,
@@ -150,6 +150,7 @@ export function ensureSchema() {
   ensureColumn('manufacturing_movements', 'batchNumber', 'TEXT');
   ensureColumn('manufacturing_entries', 'operatorName', 'TEXT');
 }
+ensureSchema();
 
 function defaultGodown(firmId: string) {
   const g: any = db.prepare("SELECT id FROM godowns WHERE firmId=? AND COALESCE(isActive,1)=1 ORDER BY isDefault DESC,name ASC LIMIT 1").get(firmId);
@@ -275,7 +276,6 @@ router.post('/physical', (req: Request, res: Response) => {
       let changed = 0;
       for (const line of items) {
         const item: any = itemForFirm(String(firmId), line.itemId, 'Item');
-        if(String(item.type||'PRODUCT').toUpperCase()==='SERVICE') throw new Error(`Service item ${item.name} is excluded from Physical Stock.`);
         const book = storeQty(String(firmId), item.id, gid);
         const actual = nonNegative(line.actualQty, `Actual quantity for ${item.name}`);
         assertItemQuantityPrecision(item, actual, 'Physical stock');

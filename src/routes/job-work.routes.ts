@@ -7,7 +7,7 @@ const router = Router();
 const uid = () => uuidv4();
 const now = () => new Date().toISOString();
 
-export function ensureSchema(){
+function ensureSchema(){
   db.exec(`
     CREATE TABLE IF NOT EXISTS job_work_orders (
       id TEXT PRIMARY KEY, firmId TEXT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('OUT','IN')),
@@ -32,6 +32,7 @@ export function ensureSchema(){
     CREATE INDEX IF NOT EXISTS idx_jw_movements_order ON job_work_movements(orderId,createdAt);
   `);
 }
+ensureSchema();
 
 function recalcOrder(orderId:string){
   const lines:any[] = db.prepare('SELECT * FROM job_work_lines WHERE orderId=?').all(orderId) as any[];

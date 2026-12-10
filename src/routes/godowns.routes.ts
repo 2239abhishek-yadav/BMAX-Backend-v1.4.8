@@ -34,13 +34,11 @@ router.get('/', (req: Request, res: Response) => {
 router.get('/:id/stock', (req: Request, res: Response) => {
   try {
     const data = db.prepare(`
-      SELECT s.itemId, i.name AS itemName, COALESCE(u.shortName,u.name,'') AS unit,
-             COALESCE(SUM(s.quantity),0) AS quantity, MAX(s.updatedAt) AS updatedAt
+      SELECT s.itemId, i.name AS itemName, COALESCE(u.shortName,u.name,'') AS unit, s.quantity, s.updatedAt
       FROM inventory_stock s
-      JOIN items i ON i.id=s.itemId AND i.firmId=s.firmId
+      JOIN items i ON i.id=s.itemId
       LEFT JOIN units u ON u.id=i.unitId
       WHERE s.firmId=? AND s.godownId=? AND i.isActive=1
-      GROUP BY s.itemId, i.name, u.shortName, u.name
       ORDER BY i.name
     `).all([req.query.firmId, req.params.id]);
     res.json({ success: true, data });
