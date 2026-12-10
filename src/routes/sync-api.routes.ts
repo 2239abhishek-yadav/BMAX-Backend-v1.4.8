@@ -39,6 +39,7 @@ async function callDurableStore(action: string, body: Record<string, unknown>, r
     error.status = response.status >= 400 && response.status < 600 ? response.status : 502;
     error.code = String(result?.code || 'SYNC_STORAGE_REJECTED');
     error.upstreamRequestId = String(result?.requestId || '');
+    error.upstreamDiagnostic = result?.diagnostic && typeof result.diagnostic === 'object' ? result.diagnostic : undefined;
     throw error;
   }
   return result.data ?? result;
@@ -46,8 +47,8 @@ async function callDurableStore(action: string, body: Record<string, unknown>, r
 function sendError(res: Response, error: any, requestId: string, stage: string) {
   const status = Number(error?.status || 502);
   const safeStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502;
-  console.error('[B-MAX Sync API]', { requestId, stage, status: safeStatus, code: String(error?.code || 'SYNC_API_ERROR'), message: String(error?.message || 'Synchronization request failed').slice(0, 240), upstreamRequestId: String(error?.upstreamRequestId || '') || undefined });
-  return res.status(safeStatus).json({ success: false, error: String(error?.message || 'Synchronization request failed.'), code: String(error?.code || 'SYNC_API_ERROR'), requestId, stage });
+  console.error('[B-MAX Sync API]', { requestId, stage, status: safeStatus, code: String(error?.code || 'SYNC_API_ERROR'), message: String(error?.message || 'Synchronization request failed').slice(0, 240), upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, upstreamDiagnostic: error?.upstreamDiagnostic });
+  return res.status(safeStatus).json({ success: false, error: String(error?.message || 'Synchronization request failed.'), code: String(error?.code || 'SYNC_API_ERROR'), requestId, stage, upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, diagnostic: error?.upstreamDiagnostic });
 }
 
 // Readiness verifies the actual persistent MySQL/account store, not merely that
