@@ -188,12 +188,6 @@ try {
   startupPhase = 'initializeDatabase';
   console.log('[STARTUP] Beginning initializeDatabase');
   initializeDatabase();
-  // Route-specific tables must be created only after the core schema exists.
-  // Route modules are imported above, so these hooks must never run at module load.
-  ensureRoundOffColumn();
-  ensureStockManagementSchema();
-  ensureStockTransferSchema();
-  ensureJobWorkSchema();
   // Preserve customer document-format settings across startup and upgrades.
   startupPhase = 'counter-sales schema';
   console.log('[STARTUP] Beginning counter-sales schema');
