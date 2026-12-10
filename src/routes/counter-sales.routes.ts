@@ -8,7 +8,7 @@ import { expiryFromLegacyDate, parseExpiryInput, normalizeExpiryMonth, normalize
 import { assertDocumentItemQuantities } from '../lib/quantityPolicy';
 
 const router = Router();
-const ensureRoundOffColumn=()=>{
+export const ensureRoundOffColumn=()=>{
   // Route modules are evaluated before server.ts calls initializeDatabase().
   // Keep the Counter Sale schema self-initialising on a brand-new database.
   db.exec(`
@@ -59,7 +59,6 @@ const ensureRoundOffColumn=()=>{
   // setting this flag causes Billing handoff to reject an actually-unreserved row.
   // The reserve endpoint and Billing handoff both safely reserve rows whose flag is 0.
 };
-ensureRoundOffColumn();
 const isNegativeStockAllowed = (firmId: string) => getNegativeStockAllowed(firmId);
 const isServiceItem=(item:any)=>String(item?.type||'PRODUCT').toUpperCase()==='SERVICE';
 

@@ -32,7 +32,7 @@ function ensureColumn(table: string, column: string, definition: string) {
   if (!columns.some((c: any) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
-function ensureSchema() {
+export function ensureSchema() {
   db.exec(`
     CREATE TABLE IF NOT EXISTS physical_stock_sessions (
       id TEXT PRIMARY KEY, firmId TEXT NOT NULL, godownId TEXT, sessionDate TEXT NOT NULL,
@@ -150,7 +150,6 @@ function ensureSchema() {
   ensureColumn('manufacturing_movements', 'batchNumber', 'TEXT');
   ensureColumn('manufacturing_entries', 'operatorName', 'TEXT');
 }
-ensureSchema();
 
 function defaultGodown(firmId: string) {
   const g: any = db.prepare("SELECT id FROM godowns WHERE firmId=? AND COALESCE(isActive,1)=1 ORDER BY isDefault DESC,name ASC LIMIT 1").get(firmId);

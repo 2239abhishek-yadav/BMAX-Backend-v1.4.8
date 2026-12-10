@@ -15,6 +15,10 @@ import profileRouter from './routes/profile.routes';
 import cloudBackupRouter from './routes/cloud-backup.routes';
 import syncApiRouter from './routes/sync-api.routes';
 import { ensureCrmSchema } from './lib/crm';
+import { ensureRoundOffColumn } from './routes/counter-sales.routes';
+import { ensureSchema as ensureStockManagementSchema } from './routes/stock-management.routes';
+import { ensureSchema as ensureStockTransferSchema } from './routes/stock-transfer.routes';
+import { ensureSchema as ensureJobWorkSchema } from './routes/job-work.routes';
 import { accessControl } from './middleware/access-control';
 import { previewAddonActivation, activateAddon } from './lib/subscription';
 
@@ -184,7 +188,25 @@ try {
   startupPhase = 'initializeDatabase';
   console.log('[STARTUP] Beginning initializeDatabase');
   initializeDatabase();
+  // Route-specific tables must be created only after the core schema exists.
+  // Route modules are imported above, so these hooks must never run at module load.
+  ensureRoundOffColumn();
+  ensureStockManagementSchema();
+  ensureStockTransferSchema();
+  ensureJobWorkSchema();
   // Preserve customer document-format settings across startup and upgrades.
+  startupPhase = 'counter-sales schema';
+  console.log('[STARTUP] Beginning counter-sales schema');
+  ensureRoundOffColumn();
+  startupPhase = 'stock-management schema';
+  console.log('[STARTUP] Beginning stock-management schema');
+  ensureStockManagementSchema();
+  startupPhase = 'stock-transfer schema';
+  console.log('[STARTUP] Beginning stock-transfer schema');
+  ensureStockTransferSchema();
+  startupPhase = 'job-work schema';
+  console.log('[STARTUP] Beginning job-work schema');
+  ensureJobWorkSchema();
   startupPhase = 'ensureCrmSchema';
   console.log('[STARTUP] Beginning ensureCrmSchema');
   ensureCrmSchema();
