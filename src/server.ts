@@ -1,4 +1,6 @@
 import express from 'express';
+import http from 'http';
+import { attachRealtimeSync } from './sync/realtime';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
@@ -11,7 +13,7 @@ import activationRouter from './routes/activation.routes';
 import addonRouter from './routes/addon.routes';
 import profileRouter from './routes/profile.routes';
 import cloudBackupRouter from './routes/cloud-backup.routes';
-import cloudSyncRouter from './routes/cloud-sync.routes';
+import syncApiRouter from './routes/sync-api.routes';
 import { ensureCrmSchema } from './lib/crm';
 import { accessControl } from './middleware/access-control';
 import { previewAddonActivation, activateAddon } from './lib/subscription';
@@ -92,8 +94,9 @@ app.use('/addons', activationRouter);
 app.use('/api/profile', profileRouter);
 // Customer cloud backups are authorized by a short-lived Hostinger account session.
 app.use('/api/cloud-backup', cloudBackupRouter);
-app.use('/api/cloud-sync', cloudSyncRouter);
-app.use('/cloud-sync', cloudSyncRouter);
+// Canonical public synchronization API. Legacy cloud-sync aliases remain temporarily
+// for already-shipped desktop builds; new builds use only /api/v1/sync.
+app.use('/api/v1/sync', syncApiRouter);
 app.use(accessControl);
 // AI document/chat gateway: validates the central account session and firm ownership before forwarding requests.
 app.use('/api', router);
@@ -120,8 +123,7 @@ app.get('/__bmax/diagnostics', (_req: express.Request, res: express.Response) =>
       login: ['POST /subscription/login', 'POST /api/subscription/login'],
       companyCreated: ['POST /subscription/company-created', 'POST /api/subscription/company-created'],
       plans: ['GET /subscription/plans', 'GET /api/subscription/plans'],
-      cloudSync: ['POST /api/cloud-sync/exchange', 'POST /cloud-sync/exchange'],
-      cloudSyncHealth: ['GET /api/cloud-sync/health', 'GET /cloud-sync/health'],
+      syncApiV1: ['GET /api/v1/sync/health', 'POST /api/v1/sync/devices/register', 'POST /api/v1/sync/exchange', 'POST /api/v1/sync/events/ack'],
     },
     accountServerConfigured: Boolean(String(process.env.BMAX_PHP_ACCOUNT_API_URL || '').trim() && String(process.env.BMAX_PHP_ACCOUNT_API_TOKEN || '').trim()),
     centralLicenseServerEnabled: String(process.env.BMAX_USE_CENTRAL_LICENSE_SERVER || '') === '1',
@@ -155,7 +157,9 @@ try {
       ? '0.0.0.0'
       : '127.0.0.1';
 
-  const server = app.listen(PORT, HOST, () => {
+  const server = http.createServer(app);
+  attachRealtimeSync(server);
+  server.listen(PORT, HOST, () => {
     const address = server.address();
     const actualPort = typeof address === 'object' && address ? address.port : PORT;
     console.log(`BMAX_BACKEND_READY:${actualPort}`);

@@ -1,3 +1,5 @@
+import { initializeEventArchitecture } from './event-architecture';
+import { initializeOfflineFirst } from './offline-first';
 import { getDeviceIdentity } from './device';
 
 export const SYNC_TABLES = [
@@ -116,6 +118,20 @@ export function initializeSyncSchema(db: any) {
       currentRemoteDeviceId TEXT
     );
     INSERT OR IGNORE INTO sync_runtime(id,suppressTriggers) VALUES(1,0);
+  `);
+
+  initializeEventArchitecture(db);
+  initializeOfflineFirst(db);
+
+  // Hot-path indexes for bounded incremental delivery and recovery. These are
+  // additive and safe for existing installations.
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sync_changes_firm_version_device
+      ON sync_changes(firmId,version,deviceId);
+    CREATE INDEX IF NOT EXISTS idx_sync_cloud_outbox_firm_created
+      ON sync_cloud_outbox(createdAt,changeId);
+    CREATE INDEX IF NOT EXISTS idx_sync_queue_target_ready
+      ON sync_queue(target,status,nextRetryAt,createdAt);
   `);
 
   const identity = getDeviceIdentity();
