@@ -46,7 +46,7 @@ export function attachRealtimeSync(server:http.Server) {
         const accountSessionToken=String(message.accountSessionToken||'').trim();
         const firmId=String(message.firmId||'').trim();
         const deviceId=String(message.deviceId||'').trim();
-        if(!/^\S+@\S+\.\S+$/.test(email)||! /^[a-f0-9]{64}$/i.test(accountSessionToken)||! /^[a-zA-Z0-9._:-]{1,100}$/.test(firmId)||! /^BMAX-[a-f0-9-]{20,}$/i.test(deviceId)){ws.close(4401,'Invalid identity');return;}
+        if(!/^\S+@\S+\.\S+$/.test(email)||! /^[a-f0-9]{64}$/i.test(accountSessionToken)||! /^[a-zA-Z0-9._:-]{1,100}$/.test(firmId)||! /^(?:BMAX-[A-Za-z0-9][A-Za-z0-9._:-]{11,123}|[A-Za-z0-9][A-Za-z0-9._:-]{19,127})$/i.test(deviceId)){ws.close(4401,'Invalid identity');return;}
         try{
           await validateSession(email,accountSessionToken,firmId,deviceId);
           const same=Array.from(peers).filter(p=>p.firmId===firmId&&p.deviceId===deviceId);

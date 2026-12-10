@@ -67,7 +67,7 @@ router.post('/devices/register', async (req: Request, res: Response) => {
   try {
     const identity = session(req);
     const deviceId = String(req.body?.deviceId || '').trim();
-    if (!/^BMAX-[a-f0-9-]{20,}$/i.test(deviceId)) return res.status(400).json({ success: false, error: 'A valid B-MAX device identity is required.', code: 'INVALID_DEVICE_IDENTITY', requestId });
+    if (!/^(?:BMAX-[A-Za-z0-9][A-Za-z0-9._:-]{11,123}|[A-Za-z0-9][A-Za-z0-9._:-]{19,127})$/i.test(deviceId)) return res.status(400).json({ success: false, error: 'A valid B-MAX device identity is required.', code: 'INVALID_DEVICE_IDENTITY', requestId });
     const data = await callDurableStore('sync_exchange', { ...identity, deviceId, cursor: 0, baselineCursor: 0, changes: [] }, requestId);
     return res.json({ success: true, data: { ...data, deviceId, firmId: identity.firmId, registered: true }, requestId });
   } catch (error: any) { return sendError(res, error, requestId, 'device-registration'); }
@@ -84,7 +84,7 @@ router.post('/exchange', async (req: Request, res: Response) => {
     const cursor = Math.max(0, Math.floor(Number(req.body?.cursor) || 0));
     const baselineCursor = Math.max(0, Math.floor(Number(req.body?.baselineCursor) || 0));
     const deviceId = String(req.body?.deviceId || '').trim();
-    if (!/^BMAX-[a-f0-9-]{20,}$/i.test(deviceId)) return res.status(400).json({ success: false, error: 'A valid B-MAX device identity is required.', code: 'INVALID_DEVICE_IDENTITY', requestId });
+    if (!/^(?:BMAX-[A-Za-z0-9][A-Za-z0-9._:-]{11,123}|[A-Za-z0-9][A-Za-z0-9._:-]{19,127})$/i.test(deviceId)) return res.status(400).json({ success: false, error: 'A valid B-MAX device identity is required.', code: 'INVALID_DEVICE_IDENTITY', requestId });
     const ids = Array.from(new Set(changes.map((change: any) => String(change?.deviceId || '').trim()).filter(Boolean)));
     if (ids.some(id => id !== deviceId)) return res.status(400).json({ success: false, error: 'Every event in a batch must originate from the authenticated device.', code: 'DEVICE_IDENTITY_MISMATCH', requestId });
     // Company metadata registration is folded into the same public exchange
@@ -112,7 +112,7 @@ router.post('/events/ack', async (req: Request, res: Response) => {
     const identity = session(req);
     const deviceId = String(req.body?.deviceId || '').trim();
     const changeIds = Array.isArray(req.body?.changeIds) ? req.body.changeIds : [];
-    if (!/^BMAX-[a-f0-9-]{20,}$/i.test(deviceId) || changeIds.length > 100 || changeIds.some((id: any) => typeof id !== 'string' || id.length > 128)) {
+    if (!/^(?:BMAX-[A-Za-z0-9][A-Za-z0-9._:-]{11,123}|[A-Za-z0-9][A-Za-z0-9._:-]{19,127})$/i.test(deviceId) || changeIds.length > 100 || changeIds.some((id: any) => typeof id !== 'string' || id.length > 128)) {
       return res.status(400).json({ success: false, error: 'Invalid event acknowledgement.', code: 'INVALID_EVENT_ACK', requestId });
     }
     const data = await callDurableStore('sync_ack', { ...identity, deviceId, changeIds }, requestId);
