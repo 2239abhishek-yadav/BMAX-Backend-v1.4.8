@@ -15,7 +15,7 @@ function rowPayload(tableName: string, recordId: string) {
   return row || null;
 }
 
-export function listChanges(sinceVersion=0, limit=SYNC_PERFORMANCE.batchSize) {
+export function listChanges(sinceVersion: number = 0, limit: number = SYNC_PERFORMANCE.batchSize) {
   const changes = db.prepare(`SELECT * FROM sync_changes WHERE version>? AND deviceId<>? ORDER BY version LIMIT ?`).all(sinceVersion, identity.deviceId, limit) as any[];
   return changes.map(c => ({ ...c, payload: c.operation === 'DELETE' ? null : rowPayload(c.tableName,c.recordId) }));
 }
@@ -59,7 +59,9 @@ function applyRemoteChange(change: any) {
     const prior=db.prepare(`SELECT id FROM sync_conflicts WHERE remoteChangeId=? AND resolution='PENDING' LIMIT 1`).get(change.changeId) as any;
     if(!prior){
       const localPayload=existing?.operation==='DELETE'?null:rowPayload(change.tableName,change.recordId);
-      const conflictId=String(db.prepare(`INSERT INTO sync_conflicts(id,firmId,gstRegistrationId,tableName,recordId,localChangeId,remoteChangeId,localVersion,remoteVersion,localPayload,remotePayload,createdAt,errorCode,errorMessage) VALUES(lower(hex(randomblob(16))),?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).get(change.firmId||null,change.gstRegistrationId||null,change.tableName,change.recordId,existing?.changeId||change.changeId,change.changeId,existing?.version||0,change.version,JSON.stringify(localPayload),JSON.stringify(change.payload),now,reason,`Held for controlled resolution by ${policy} policy.`) as any).id;
+      const conflictRow=db.prepare(`INSERT INTO sync_conflicts(id,firmId,gstRegistrationId,tableName,recordId,localChangeId,remoteChangeId,localVersion,remoteVersion,localPayload,remotePayload,createdAt,errorCode,errorMessage) VALUES(lower(hex(randomblob(16))),?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).get(change.firmId||null,change.gstRegistrationId||null,change.tableName,change.recordId,existing?.changeId||change.changeId,change.changeId,existing?.version||0,change.version,JSON.stringify(localPayload),JSON.stringify(change.payload),now,reason,`Held for controlled resolution by ${policy} policy.`) as {id?:string}|undefined;
+      const conflictId=String(conflictRow?.id||'');
+      if(!conflictId) throw new Error('Failed to create sync conflict record.');
       const companyId=String(change.firmId||change.gstRegistrationId||'UNSCOPED');
       db.prepare(`INSERT OR IGNORE INTO sync_event_conflicts(conflictId,companyId,entityType,entityId,localEventId,remoteEventId,conflictKind,localVersion,remoteVersion,detailsJson,createdAt) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(conflictId,companyId,change.tableName,change.recordId,String(existing?.changeId||change.changeId),String(change.changeId),reason,Number(existing?.version||0),Number(change.version||0),JSON.stringify({policy,sourceDeviceId:change.deviceId,sourceChangedAt:change.changedAt,sourcePayload:change.payload,sourceIntegrityHash:change.integrityHash||null}),now);
       db.prepare(`INSERT INTO sync_conflict_audit(auditId,conflictId,companyId,entityType,entityId,sourceDeviceId,sourceEventId,sourceVersion,sourceOccurredAt,sourcePayload,sourceIntegrityHash,policy,decision,recordedAt) VALUES(lower(hex(randomblob(16))),?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(conflictId,companyId,change.tableName,change.recordId,String(change.deviceId),String(change.changeId),Number(change.version||0),String(change.changedAt),JSON.stringify(change.payload),change.integrityHash||null,policy,'HELD_PENDING_MANUAL_RESOLUTION',now);
