@@ -1,6 +1,9 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import Database from 'better-sqlite3';
+import { BACKUP_IMPLICIT_RELATIONS } from './backup-relations';
+import { verifyBackupIntegrityManifest } from './backup-integrity';
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-');
 const cryptoSafeStamp = () => `${stamp()}-${process.pid}-${Math.random().toString(16).slice(2, 10)}`;
@@ -17,6 +20,8 @@ export function validateBackupFile(filePath: string) {
   try {
     const integrity = checkDb.pragma('integrity_check') as any[];
     if (!integrity.length || String(integrity[0].integrity_check).toLowerCase() !== 'ok') throw new Error('Backup integrity check failed.');
+    const selfCheck=verifyBackupIntegrityManifest(checkDb);
+    if(selfCheck.present && !selfCheck.verified) throw new Error('Backup self-verification failed.');
     const tables = new Set((checkDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as any[]).map(x => String(x.name)));
     if (!tables.has('firms') || !tables.has('items') || !tables.has('documents')) throw new Error('Backup does not contain the required B-MAX business tables.');
   } finally { checkDb.close(); }
@@ -29,66 +34,72 @@ export function applyPendingDatabaseRestore(dbPath: string) {
   const dir = path.dirname(dbPath);
   const pending = path.join(dir, 'bmax-restore-pending.db');
   if (!fs.existsSync(pending)) return { applied: false };
-  validateBackupFile(pending);
-  fs.mkdirSync(path.join(dir, 'backups'), { recursive: true });
-  if (fs.existsSync(dbPath)) {
-    const rollback = path.join(dir, 'backups', `bmax-before-restore-${stamp()}.db`);
-    // Open/checkpoint the current DB and use SQLite VACUUM INTO so any committed WAL
-    // content is included in the rollback copy before sidecars are removed.
-    const current = new Database(dbPath);
-    try {
-      current.pragma('wal_checkpoint(FULL)');
-      const escaped = rollback.replace(/'/g, "''");
-      current.exec(`VACUUM INTO '${escaped}'`);
-    } finally { current.close(); }
-  }
-  // At startup no application DB connection is open. The rollback snapshot above
-  // already contains committed WAL data; remove stale sidecars before the new DB
-  // is installed so they can never be replayed against the restored database.
-  for (const suffix of ['-wal', '-shm']) fs.rmSync(dbPath + suffix, { force: true });
-
-  // Windows does not reliably allow rename-over-existing-file. Move the old DB
-  // aside, install the validated replacement, and restore the old path if the
-  // install fails. Keep the pending file on failure so startup can report/retry.
-  const replacement = `${dbPath}.restore-replacement`;
-  const displaced = `${dbPath}.pre-restore-${cryptoSafeStamp()}.tmp`;
-  try { fs.rmSync(replacement, { force: true }); } catch {}
-  fs.copyFileSync(pending, replacement);
-  validateBackupFile(replacement);
-  let movedOld = false;
-  try {
-    if (fs.existsSync(dbPath)) { fs.renameSync(dbPath, displaced); movedOld = true; }
-    fs.renameSync(replacement, dbPath);
-  } catch (error) {
-    try { fs.rmSync(dbPath, { force: true }); } catch {}
-    if (movedOld && fs.existsSync(displaced)) {
-      try { fs.renameSync(displaced, dbPath); } catch (rollbackError) {
-        throw new Error(`Restore installation failed and automatic rollback also failed. Original DB is preserved at ${displaced}. Details: ${String(rollbackError)}`);
-      }
-    }
-    throw error;
-  } finally {
-    try { fs.rmSync(replacement, { force: true }); } catch {}
-  }
-  if (movedOld) { try { fs.rmSync(displaced, { force: true }); } catch {} }
-  fs.rmSync(pending, { force: true });
-  return { applied: true };
+  // Never replace the entire SQLite database from a legacy pending import.
+  // Such a file can contain several companies and would overwrite unrelated
+  // firms when the user intended to restore only the currently selected firm.
+  // Preserve it for recovery, but require the company-scoped import workflow.
+  const quarantineDir = path.join(dir, 'backups', 'blocked-whole-database-restores');
+  fs.mkdirSync(quarantineDir, { recursive: true });
+  const quarantined = path.join(quarantineDir, `bmax-restore-pending-${stamp()}.db`);
+  fs.renameSync(pending, quarantined);
+  return {
+    applied: false,
+    blocked: true,
+    quarantinedFile: path.basename(quarantined),
+    reason: 'Company-scoped restore is required. Import the backup into the selected company from Data Backup.'
+  };
 }
 
 
-/** Merge one isolated firm backup into the existing live database without
- * replacing or deleting any other firm. Existing rows for only this Firm ID
- * are replaced inside a single transaction; unrelated firms are untouched.
+
+function restoreFirmImageAssets(source:any, sourceFirmId:string, targetFirmId:string){
+  const exists=source.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bmax_backup_assets'").get();
+  if(!exists) return {restored:0,bytes:0,pathMap:new Map<string,string>(),createdFiles:[] as string[]};
+  const uploadRoot=process.env.UPLOADS_DIR || path.join(process.env.DB_PATH || path.join(process.cwd(),'data'),'uploads');
+  const rows=source.prepare('SELECT relativePath,content FROM bmax_backup_assets WHERE firmId=?').all(sourceFirmId) as any[];
+  const root=path.resolve(uploadRoot); const pathMap=new Map<string,string>(); const createdFiles:string[]=[];
+  let restored=0,bytes=0;
+  for(const row of rows){
+    const relative=String(row.relativePath||'');
+    if(!/^items\/[A-Za-z0-9._-]+$/.test(relative)) throw new Error('Backup contains an unsafe image path. Restore was stopped.');
+    const content=Buffer.from(row.content||[]);
+    if(!content.length || content.length>5*1024*1024) throw new Error('Backup contains an invalid or oversized item image.');
+    const ext=path.extname(relative).toLowerCase();
+    const safeFirm=targetFirmId.replace(/[^A-Za-z0-9_-]/g,'').slice(0,20)||'firm';
+    const fileName=`${safeFirm}-${crypto.createHash('sha256').update(content).digest('hex').slice(0,24)}${ext}`;
+    const targetRelative=`items/${fileName}`; const target=path.resolve(root,targetRelative);
+    if(!target.startsWith(root+path.sep)) throw new Error('Backup image path escaped the upload directory.');
+    fs.mkdirSync(path.dirname(target),{recursive:true});
+    if(!fs.existsSync(target)){
+      const temp=`${target}.restore-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(temp,content,{flag:'wx'});
+      try{fs.renameSync(temp,target);createdFiles.push(target);}catch(error){try{fs.rmSync(temp,{force:true})}catch{};if(!fs.existsSync(target))throw error;}
+    }
+    pathMap.set(`/uploads/${relative}`,`/uploads/${targetRelative}`);
+    restored++; bytes+=content.length;
+  }
+  return {restored,bytes,pathMap,createdFiles};
+}
+
+/** Import a single-firm backup into the explicitly selected destination firm.
+ * Source and destination Firm IDs may differ. All tenant rows are re-scoped to
+ * the destination; imported row primary keys are regenerated and declared FKs
+ * remapped so importing the same backup cannot replace another firm's records.
+ * Only the selected destination firm's existing rows are replaced.
  */
-export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, firmIdRaw:string){
-  const firmId=String(firmIdRaw||'').trim();
-  if(!firmId || firmId.length>100) throw new Error('A valid company ID is required for restore.');
+export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, targetFirmIdRaw:string){
+  const targetFirmId=String(targetFirmIdRaw||'').trim();
+  if(!targetFirmId || targetFirmId.length>100) throw new Error('A valid destination company ID is required for restore.');
   validateBackupFile(backupPath);
   const source=new Database(backupPath,{readonly:true,fileMustExist:true});
-  const excluded=new Set(['sync_devices','sync_changes','sync_queue','sync_checkpoints','sync_conflicts','sync_tombstones','sync_files','sync_settings','sync_runtime','subscription_state','subscription_addons']);
+  const excluded=new Set(['bmax_backup_assets','sync_devices','sync_changes','sync_queue','sync_checkpoints','sync_conflicts','sync_tombstones','sync_files','sync_settings','sync_runtime','sync_cloud_outbox','sync_cloud_outbox','subscription_state','subscription_addons']);
   try{
     const sourceFirmRows=source.prepare('SELECT id,name FROM firms').all() as any[];
-    if(sourceFirmRows.length!==1 || String(sourceFirmRows[0].id)!==firmId) throw new Error('This backup belongs to a different company. Restore was stopped.');
+    if(sourceFirmRows.length!==1 || !String(sourceFirmRows[0].id||'')) throw new Error('The backup must contain exactly one identifiable company.');
+    const sourceFirmId=String(sourceFirmRows[0].id);
+    const targetFirm=targetDb.prepare('SELECT id,name FROM firms WHERE id=?').get(targetFirmId) as any;
+    if(!targetFirm) throw new Error('The selected destination company does not exist on this PC. Refresh the company list and try again.');
+    const otherFirmIdsBefore=(targetDb.prepare('SELECT id FROM firms WHERE id<>? ORDER BY id').all(targetFirmId) as any[]).map(row=>String(row.id));
     const sourceTables=(source.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as any[]).map(x=>String(x.name)).filter(x=>!excluded.has(x));
     const sourceCols=new Map<string,Set<string>>();
     const sourceFks=new Map<string,any[]>();
@@ -105,7 +116,9 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, fir
       changed=false;
       for(const table of sourceTables){
         if(included.has(table) || table==='users') continue;
-        if((sourceFks.get(table)||[]).some(fk=>included.has(String(fk.table)))){included.add(table);changed=true;}
+        const declared=(sourceFks.get(table)||[]).some(fk=>included.has(String(fk.table)));
+        const implicit=Object.entries(BACKUP_IMPLICIT_RELATIONS).some(([column,parent])=>sourceCols.get(table)?.has(column)&&included.has(parent));
+        if(declared||implicit){included.add(table);changed=true;}
       }
     }
     if(included.has('firm_users') && sourceTables.includes('users')) included.add('users');
@@ -120,13 +133,17 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, fir
     }
     const getRows=(table:string)=>{
       const cols=sourceCols.get(table)||new Set<string>();
-      if(table==='firms') return source.prepare('SELECT * FROM firms WHERE id=?').all(firmId) as any[];
-      if(table==='users') return source.prepare('SELECT * FROM users WHERE id IN (SELECT userId FROM firm_users WHERE firmId=?)').all(firmId) as any[];
-      if(cols.has('firmId')) return source.prepare(`SELECT * FROM \`${table.replace(/`/g,'``')}\` WHERE firmId=?`).all(firmId) as any[];
+      if(table==='firms') return source.prepare('SELECT * FROM firms WHERE id=?').all(sourceFirmId) as any[];
+      if(table==='users') return source.prepare('SELECT * FROM users WHERE id IN (SELECT userId FROM firm_users WHERE firmId=?)').all(sourceFirmId) as any[];
+      if(cols.has('firmId')) return source.prepare(`SELECT * FROM \`${table.replace(/`/g,'``')}\` WHERE firmId=?`).all(sourceFirmId) as any[];
       const predicates=(sourceFks.get(table)||[]).filter(fk=>included.has(String(fk.table))).map(fk=>{
         const child=String(fk.from).replace(/"/g,'""'); const parent=String(fk.table).replace(/"/g,'""'); const parentCol=String(fk.to||'id').replace(/"/g,'""');
         return `\`${child}\` IN (SELECT \`${parentCol}\` FROM \`${parent}\`)`;
       });
+      for(const [childColumn,parentTable] of Object.entries(BACKUP_IMPLICIT_RELATIONS)){
+        if(!cols.has(childColumn)||!included.has(parentTable)||!sourceTables.includes(parentTable)) continue;
+        predicates.push(`\`${childColumn}\` IN (SELECT id FROM \`${parentTable}\`)`);
+      }
       if(!predicates.length) return [];
       return source.prepare(`SELECT * FROM \`${table.replace(/`/g,'``')}\` WHERE ${predicates.join(' OR ')}`).all() as any[];
     };
@@ -135,42 +152,86 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, fir
     for(const table of targetTables) targetCols.set(table,new Set((targetDb.prepare(`PRAGMA table_info(\`${table.replace(/`/g,'``')}\`)`).all() as any[]).map((c:any)=>String(c.name))));
     const targetFks=new Map<string,any[]>();
     for(const table of targetTables) targetFks.set(table,targetDb.prepare(`PRAGMA foreign_key_list(\`${table.replace(/`/g,'``')}\`)`).all() as any[]);
+    // Never silently downgrade a backup by skipping tables or dropping columns.
+    // That behavior is a direct cause of apparently successful restores with
+    // missing item attributes, stock detail, or transaction fields.
+    for(const table of included){
+      if(!targetTables.has(table)) throw new Error(`This backup contains the business table ${table}, which this B-MAX version cannot restore. Update B-MAX before restoring.`);
+      const sourceColumns=sourceCols.get(table)||new Set<string>();
+      const destinationColumns=targetCols.get(table)||new Set<string>();
+      const missing=[...sourceColumns].filter(column=>!destinationColumns.has(column));
+      if(missing.length) throw new Error(`Backup restore stopped safely: table ${table} has fields not supported by this B-MAX version (${missing.slice(0,5).join(', ')}). Update B-MAX before restoring.`);
+    }
     const targetFirmTables=[...targetTables].filter(table=>targetCols.get(table)?.has('firmId')&&!excluded.has(table));
+    // Allocate fresh primary keys for imported tenant rows. This prevents an
+    // import into a second company on the same PC from replacing rows owned by
+    // the original company when UUIDs in the backup are identical.
+    const rowIdMaps=new Map<string,Map<string,string>>();
+    for(const table of included){
+      if(table==='firms'||table==='users'||!sourceTables.includes(table)) continue;
+      const pk=(source.prepare(`PRAGMA table_info(\`${table.replace(/`/g,'``')}\`)`).all() as any[]).filter(c=>Number(c.pk)>0).sort((a,b)=>Number(a.pk)-Number(b.pk));
+      if(pk.length!==1 || /INT/i.test(String(pk[0].type||''))) continue;
+      const map=new Map<string,string>();
+      for(const row of getRows(table)){ const old=String(row[pk[0].name]??''); if(old && !map.has(old)) map.set(old,crypto.randomUUID()); }
+      rowIdMaps.set(table,map);
+    }
+    const importedRowCounts=new Map<string,number>();
+    const expectedRowCounts=new Map<string,number>();
     const tx=targetDb.transaction(()=>{
       targetDb.pragma('defer_foreign_keys = ON');
       if(targetTables.has('sync_runtime')) targetDb.prepare('UPDATE sync_runtime SET suppressTriggers=1 WHERE id=1').run();
       if(targetTables.has('sync_changes')){
-        if(targetTables.has('sync_queue')) targetDb.prepare('DELETE FROM sync_queue WHERE changeId IN (SELECT changeId FROM sync_changes WHERE firmId=?)').run(firmId);
-        targetDb.prepare('DELETE FROM sync_changes WHERE firmId=?').run(firmId);
+        if(targetTables.has('sync_queue')) targetDb.prepare('DELETE FROM sync_queue WHERE changeId IN (SELECT changeId FROM sync_changes WHERE firmId=?)').run(targetFirmId);
+        targetDb.prepare('DELETE FROM sync_changes WHERE firmId=?').run(targetFirmId);
       }
-      for(const table of ['sync_conflicts','sync_tombstones','sync_files']) if(targetTables.has(table)) targetDb.prepare(`DELETE FROM \`${table}\` WHERE firmId=?`).run(firmId);
+      for(const table of ['sync_conflicts','sync_tombstones','sync_files']) if(targetTables.has(table)) targetDb.prepare(`DELETE FROM \`${table}\` WHERE firmId=?`).run(targetFirmId);
+      // Remove legacy child rows that have no firmId and no declared FK.
+      // They must be cleared by selected-company parent IDs before those
+      // parents are replaced, otherwise old transaction/stock sidecars remain
+      // and can duplicate or contradict restored totals.
+      for(const table of targetTables){
+        if(targetCols.get(table)?.has('firmId')) continue;
+        const clauses:string[]=[];
+        for(const [childColumn,parent] of Object.entries(BACKUP_IMPLICIT_RELATIONS)){
+          if(!targetCols.get(table)?.has(childColumn)||!targetTables.has(parent)) continue;
+          const parentCols=targetCols.get(parent)||new Set<string>();
+          if(parent==='firms') clauses.push(`\`${childColumn}\` IN (SELECT id FROM firms WHERE id=?)`);
+          else if(parentCols.has('firmId')) clauses.push(`\`${childColumn}\` IN (SELECT id FROM \`${parent.replace(/`/g,'``')}\` WHERE firmId=?)`);
+        }
+        if(clauses.length){
+          const sql=`DELETE FROM \`${table.replace(/`/g,'``')}\` WHERE ${clauses.join(' OR ')}`;
+          targetDb.prepare(sql).run(...Array(clauses.length).fill(targetFirmId));
+        }
+      }
       // Remove every existing tenant-scoped row for this Firm ID, including
-      // newer tables absent from an older backup. FK cascades remove dependent
-      // no-firmId children such as payroll_items.
+      // newer tables absent from an older backup. FK cascades remove declared
+      // dependent rows; the explicit pass above handles legacy undeclared links.
       for(const table of targetFirmTables){
-        targetDb.prepare(`DELETE FROM \`${table.replace(/`/g,'``')}\` WHERE firmId=?`).run(firmId);
+        targetDb.prepare(`DELETE FROM \`${table.replace(/`/g,'``')}\` WHERE firmId=?`).run(targetFirmId);
       }
-      if(targetTables.has('firms')) targetDb.prepare('DELETE FROM firms WHERE id=?').run(firmId);
+      if(targetTables.has('firms')) targetDb.prepare('DELETE FROM firms WHERE id=?').run(targetFirmId);
       // Users are global identities and can be shared by multiple firms. Map
       // source user IDs to existing local users by email so recovery-workspace
       // users created on a fresh PC are not duplicated or orphaned.
       const userIdMap=new Map<string,string>();
       for(const table of order){
         if(!targetTables.has(table)) continue;
-        const rows=getRows(table); if(!rows.length) continue;
+        const rows=getRows(table); expectedRowCounts.set(table,rows.length); if(!rows.length) continue;
         const destCols=targetCols.get(table)||new Set<string>();
         const names=Object.keys(rows[0]).filter(name=>destCols.has(name));
         if(!names.length) continue;
-        const sql=`INSERT ${table==='users'?'OR IGNORE':'OR REPLACE'} INTO \`${table.replace(/`/g,'``')}\` (${names.map(n=>`\`${n.replace(/`/g,'``')}\``).join(',')}) VALUES (${names.map(()=>'?').join(',')})`;
+        const sql=`INSERT ${table==='users'?'OR IGNORE':''} INTO \`${table.replace(/`/g,'``')}\` (${names.map(n=>`\`${n.replace(/`/g,'``')}\``).join(',')}) VALUES (${names.map(()=>'?').join(',')})`;
         const stmt=targetDb.prepare(sql);
         for(const originalRow of rows){
           const row={...originalRow};
+          if(table==='firms') row.id=targetFirmId;
           if(table==='users'){
             let existing=targetDb.prepare('SELECT id,email FROM users WHERE id=? LIMIT 1').get(String(row.id||'')) as any;
             if(existing && row.email && String(existing.email||'').toLowerCase()!==String(row.email).toLowerCase()) existing=null;
             if(!existing && row.email) existing=targetDb.prepare('SELECT id,email FROM users WHERE lower(email)=lower(?) LIMIT 1').get(String(row.email)) as any;
             if(existing?.id){userIdMap.set(String(row.id),String(existing.id));continue;}
-            stmt.run(...names.map(name=>row[name]));
+            const userInsert=stmt.run(...names.map(name=>row[name]));
+            if(Number(userInsert.changes||0)>0) importedRowCounts.set(table,(importedRowCounts.get(table)||0)+Number(userInsert.changes||0));
             const inserted=targetDb.prepare('SELECT id FROM users WHERE id=? LIMIT 1').get(String(row.id||'')) as any;
             const byEmail=!inserted&&row.email?targetDb.prepare('SELECT id FROM users WHERE lower(email)=lower(?) LIMIT 1').get(String(row.email)) as any:null;
             const actual=inserted||byEmail;
@@ -178,20 +239,84 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, fir
             userIdMap.set(String(row.id),String(actual.id));
             continue;
           }
-          for(const fk of (sourceFks.get(table)||[]).filter(f=>String(f.table)==='users')){
-            const from=String(fk.from); const oldId=String(row[from]||'');
-            if(userIdMap.has(oldId)) row[from]=userIdMap.get(oldId);
+          // Repoint tenant columns and declared foreign keys to the destination
+          // firm and to the freshly allocated IDs of imported parent rows.
+          if(Object.prototype.hasOwnProperty.call(row,'firmId')) row.firmId=targetFirmId;
+          for(const fk of (sourceFks.get(table)||[])){
+            const parent=String(fk.table); const from=String(fk.from); const oldId=String(row[from]??'');
+            if(parent==='firms' && oldId===sourceFirmId){ row[from]=targetFirmId; continue; }
+            if(parent==='users' && userIdMap.has(oldId)){ row[from]=userIdMap.get(oldId); continue; }
+            const parentMap=rowIdMaps.get(parent); if(parentMap?.has(oldId)) row[from]=parentMap.get(oldId);
           }
-          stmt.run(...names.map(name=>row[name]));
+          // Remap known legacy links that do not declare SQLite FOREIGN KEYs.
+          for(const [column,parent] of Object.entries(BACKUP_IMPLICIT_RELATIONS)){
+            if(!Object.prototype.hasOwnProperty.call(row,column)) continue;
+            const oldId=String(row[column]??'');
+            const parentMap=rowIdMaps.get(parent);
+            if(oldId && parentMap?.has(oldId)) row[column]=parentMap.get(oldId);
+            else if(oldId && parent==='firms' && oldId===sourceFirmId) row[column]=targetFirmId;
+          }
+          // Several legacy business tables store unit references without declared
+          // SQLite FOREIGN KEY constraints. Their Unit master rows are still
+          // tenant-scoped and receive fresh IDs during restore, so explicitly
+          // remap every known unit reference or restored items lose Unit 1/2
+          // (and price-unit) links even though the units themselves were copied.
+          const unitIdMap=rowIdMaps.get('units');
+          if(unitIdMap){
+            for(const unitColumn of ['unitId','secondaryUnitId','priceUnitId','defaultUnitId']){
+              if(Object.prototype.hasOwnProperty.call(row,unitColumn)){
+                const oldUnitId=String(row[unitColumn]??'');
+                if(oldUnitId && unitIdMap.has(oldUnitId)) row[unitColumn]=unitIdMap.get(oldUnitId);
+              }
+            }
+          }
+          const pk=(source.prepare(`PRAGMA table_info(\`${table.replace(/`/g,'``')}\`)`).all() as any[]).filter(c=>Number(c.pk)>0);
+          if(pk.length===1 && rowIdMaps.get(table)?.has(String(row[pk[0].name]??''))) row[pk[0].name]=rowIdMaps.get(table)!.get(String(row[pk[0].name]));
+          const insertResult=stmt.run(...names.map(name=>row[name]));
+          if(Number(insertResult.changes||0)!==1) throw new Error(`Backup restore row verification failed in table ${table}.`);
+          importedRowCounts.set(table,(importedRowCounts.get(table)||0)+1);
         }
+        if(table!=='users' && (importedRowCounts.get(table)||0)!==rows.length) throw new Error(`Backup restore count mismatch in table ${table}: expected ${rows.length}, restored ${importedRowCounts.get(table)||0}.`);
+      }
+      // High-value business invariants are compared before the transaction can
+      // commit. This catches missing item masters, invoice rows, stock balances,
+      // or altered transaction totals even when SQLite itself is structurally OK.
+      const compareAggregate=(table:string,sourceSql:string,targetSql:string,paramsSource:any[]=[],paramsTarget:any[]=[])=>{
+        if(!sourceTables.includes(table)||!targetTables.has(table)) return;
+        const expected=source.prepare(sourceSql).get(...paramsSource) as any;
+        const actual=targetDb.prepare(targetSql).get(...paramsTarget) as any;
+        for(const key of Object.keys(expected||{})){
+          const a=Number(expected[key]||0), b=Number(actual?.[key]||0);
+          if(Number.isFinite(a)&&Number.isFinite(b)){ if(Math.abs(a-b)>Math.max(0.000001,Math.abs(a)*1e-9)) throw new Error(`Backup restore data mismatch in ${table}.${key}: backup ${a}, restored ${b}.`); }
+          else if(String(expected[key]??'')!==String(actual?.[key]??'')) throw new Error(`Backup restore data mismatch in ${table}.${key}.`);
+        }
+      };
+      compareAggregate('items','SELECT COUNT(*) AS rowCount,COALESCE(SUM(openingStock),0) AS openingStock,COALESCE(SUM(currentStock),0) AS currentStock FROM items WHERE firmId=?','SELECT COUNT(*) AS rowCount,COALESCE(SUM(openingStock),0) AS openingStock,COALESCE(SUM(currentStock),0) AS currentStock FROM items WHERE firmId=?',[sourceFirmId],[targetFirmId]);
+      compareAggregate('documents','SELECT COUNT(*) AS rowCount,COALESCE(SUM(total),0) AS total,COALESCE(SUM(paidAmount),0) AS paidAmount,COALESCE(SUM(balanceAmount),0) AS balanceAmount FROM documents WHERE firmId=?','SELECT COUNT(*) AS rowCount,COALESCE(SUM(total),0) AS total,COALESCE(SUM(paidAmount),0) AS paidAmount,COALESCE(SUM(balanceAmount),0) AS balanceAmount FROM documents WHERE firmId=?',[sourceFirmId],[targetFirmId]);
+      compareAggregate('document_items','SELECT COUNT(*) AS rowCount,COALESCE(SUM(quantity),0) AS quantity,COALESCE(SUM(amount),0) AS amount FROM document_items WHERE firmId=?','SELECT COUNT(*) AS rowCount,COALESCE(SUM(quantity),0) AS quantity,COALESCE(SUM(amount),0) AS amount FROM document_items WHERE firmId=?',[sourceFirmId],[targetFirmId]);
+      if(targetTables.has('items')){
+        const missingNames=targetDb.prepare("SELECT COUNT(*) AS c FROM items WHERE firmId=? AND (name IS NULL OR trim(name)='')").get(targetFirmId) as any;
+        if(Number(missingNames?.c||0)>0) throw new Error('Backup restore validation failed: one or more item names are missing.');
+      }
+      if(targetTables.has('documents')){
+        const missingNumbers=targetDb.prepare("SELECT COUNT(*) AS c FROM documents WHERE firmId=? AND (documentNumber IS NULL OR trim(documentNumber)='')").get(targetFirmId) as any;
+        if(Number(missingNumbers?.c||0)>0) throw new Error('Backup restore validation failed: one or more invoice/document numbers are missing.');
       }
       if(targetTables.has('sync_runtime')) targetDb.prepare('UPDATE sync_runtime SET suppressTriggers=0 WHERE id=1').run();
       const fk=targetDb.pragma('foreign_key_check') as any[];
       if(fk.length) throw new Error('Company restore left unresolved database relationships.');
-      const verify=targetDb.prepare('SELECT id FROM firms WHERE id=?').get(firmId) as any;
+      const verify=targetDb.prepare('SELECT id FROM firms WHERE id=?').get(targetFirmId) as any;
       if(!verify) throw new Error('Company restore verification failed.');
+      const otherFirmIdsAfter=(targetDb.prepare('SELECT id FROM firms WHERE id<>? ORDER BY id').all(targetFirmId) as any[]).map((row:any)=>String(row.id));
+      if(JSON.stringify(otherFirmIdsAfter)!==JSON.stringify(otherFirmIdsBefore)) throw new Error('Company restore isolation check failed: another company was changed. The restore transaction was rolled back.');
     });
     tx();
-    return {restored:true,firmId,firmName:String(sourceFirmRows[0].name||''),tables:order.length};
+    const imageAssets=restoreFirmImageAssets(source,sourceFirmId,targetFirmId);
+    if(imageAssets.pathMap.size && targetTables.has('items') && targetCols.get('items')?.has('imageUrl')){
+      const update=targetDb.prepare('UPDATE items SET imageUrl=? WHERE firmId=? AND imageUrl=?');
+      const applyImages=targetDb.transaction(()=>{ for(const [oldUrl,newUrl] of imageAssets.pathMap) update.run(newUrl,targetFirmId,oldUrl); });
+      applyImages();
+    }
+    return {restored:true,sourceFirmId,sourceFirmName:String(sourceFirmRows[0].name||''),targetFirmId,firmId:targetFirmId,firmName:String(targetFirm.name||''),tables:order.length,rowsRestored:[...importedRowCounts.values()].reduce((a,b)=>a+b,0),integrityVerified:true,itemsVerified:importedRowCounts.has('items'),documentsVerified:importedRowCounts.has('documents'),documentItemsVerified:importedRowCounts.has('document_items'),imagesRestored:imageAssets.restored,imageBytes:imageAssets.bytes,idsRemapped:true,otherCompaniesPreserved:true};
   } finally { source.close(); }
 }

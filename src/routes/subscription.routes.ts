@@ -27,32 +27,119 @@ router.get('/plans', (_req: Request, res: Response) => {
 
 // All customer accounts are authoritative on the PHP account server so the same
 // credentials work on every PC through the Render account API proxy.
-async function phpAccountRequest(action: 'register'|'login'|'company', payload: Record<string, any>) {
+async function phpAccountRequest(action: 'register'|'login'|'company'|'diagnostics', payload: Record<string, any>) {
   const endpoint = String(process.env.BMAX_PHP_ACCOUNT_API_URL || '').trim();
   const token = String(process.env.BMAX_PHP_ACCOUNT_API_TOKEN || '').trim();
   if (!endpoint || !token) {
-    const err: any = new Error('Central account server is not configured. Set BMAX_PHP_ACCOUNT_API_URL and BMAX_PHP_ACCOUNT_API_TOKEN in Render.');
-    err.status = 503; throw err;
+    const err: any = new Error('B-MAX central account service is not configured on Render. Check that both BMAX_PHP_ACCOUNT_API_URL and BMAX_PHP_ACCOUNT_API_TOKEN are present; do not change customer passwords or account records.');
+    err.status = 503; err.code = 'HOSTINGER_ACCOUNT_API_NOT_CONFIGURED'; err.requestId = uuidv4(); throw err;
   }
   if (!/^https:\/\//i.test(endpoint)) {
-    const err: any = new Error('Central account API must use HTTPS.'); err.status = 503; throw err;
+    const err: any = new Error('The Hostinger account API URL on Render must use HTTPS. Check BMAX_PHP_ACCOUNT_API_URL.');
+    err.status = 503; err.code = 'HOSTINGER_ACCOUNT_API_URL_INVALID'; err.requestId = uuidv4(); throw err;
   }
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-bmax-api-token': token },
-    body: JSON.stringify({ action, ...payload }),
-    signal: AbortSignal.timeout(25000),
-  });
-  const data: any = await response.json().catch(() => ({}));
-  if (!response.ok || data?.success !== true) {
-    const err: any = new Error(data?.error || `Central account server returned HTTP ${response.status}.`);
-    err.status = response.status >= 400 && response.status < 600 ? response.status : 502;
-    if (typeof data?.requestId === 'string') err.requestId = data.requestId;
-    console.error('[B-MAX central account API]', { action, httpStatus: response.status, requestId: err.requestId || null, error: String(err.message).slice(0, 160) });
+
+  // Keep transport failures distinct from a customer authentication failure.
+  // A Node fetch TypeError such as "fetch failed" means Render could not reach
+  // Hostinger; it does NOT mean the customer's email/password is incorrect.
+  let response: globalThis.Response;
+  let upstreamHost = 'unresolved';
+  try { upstreamHost = new URL(endpoint).hostname; } catch { /* URL validation below handles malformed URLs. */ }
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-bmax-api-token': token },
+      body: JSON.stringify({ action, ...payload }),
+      signal: AbortSignal.timeout(25000),
+    });
+  } catch (cause: any) {
+    const causeCode = String(cause?.cause?.code || cause?.code || '');
+    const timedOut = cause?.name === 'TimeoutError' || cause?.name === 'AbortError' || /TIMEOUT/i.test(causeCode);
+    const err: any = new Error(timedOut
+      ? 'Render reached the B-MAX service, but the Hostinger account API did not respond within 25 seconds. Check Hostinger uptime, PHP/MySQL health and the configured account API URL.'
+      : 'Render could not connect to the Hostinger account API. Check BMAX_PHP_ACCOUNT_API_URL on Render, the Hostinger server/DNS and HTTPS certificate. Your customer account and password have not been changed.');
+    err.status = 503;
+    err.code = timedOut ? 'HOSTINGER_ACCOUNT_API_TIMEOUT' : 'HOSTINGER_ACCOUNT_API_UNREACHABLE';
+    err.requestId = uuidv4();
+    console.error('[B-MAX account upstream transport]', {
+      action, code: err.code, host: upstreamHost, requestId: err.requestId,
+      causeName: String(cause?.name || 'Error'), causeCode: causeCode || null,
+    });
     throw err;
   }
-  return data.data || {};
+
+  const raw = await response.text().catch(() => '');
+  let data: any = null;
+  try { data = raw ? JSON.parse(raw) : {}; } catch { data = null; }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    const err: any = new Error(`Hostinger account API responded with HTTP ${response.status}, but did not return valid JSON. Verify that BMAX_PHP_ACCOUNT_API_URL points directly to the deployed bmax-account-api.php endpoint and that no hosting/WAF page is replacing the response.`);
+    err.status = 502; err.code = 'HOSTINGER_ACCOUNT_API_INVALID_RESPONSE'; err.requestId = uuidv4();
+    console.error('[B-MAX account upstream response]', { action, httpStatus: response.status, code: err.code, host: upstreamHost, requestId: err.requestId });
+    throw err;
+  }
+  if (!response.ok || data?.success !== true) {
+    let message = String(data?.error || `Hostinger account API returned HTTP ${response.status}.`);
+    let code = String(data?.code || 'HOSTINGER_ACCOUNT_API_REJECTED');
+    // Hostinger's HTTP 401 "Unauthorized" is the server-to-server API token,
+    // not the customer's own password (customer mismatch has a different message).
+    if (response.status === 401 && /^unauthorized$/i.test(message.trim())) {
+      message = 'Hostinger rejected the Render-to-Hostinger API token. Check that BMAX_PHP_ACCOUNT_API_TOKEN in Render matches BMAX_API_TOKEN in the private Hostinger config.php.';
+      code = 'HOSTINGER_API_TOKEN_REJECTED';
+    } else if (response.status === 404) {
+      message = 'The Hostinger account API returned 404. Check that BMAX_PHP_ACCOUNT_API_URL points directly to the deployed bmax-account-api.php file.';
+      code = 'HOSTINGER_ACCOUNT_API_NOT_FOUND';
+    }
+    const err: any = new Error(message);
+    err.status = response.status >= 400 && response.status < 600 ? response.status : 502;
+    err.code = code;
+    if (typeof data?.requestId === 'string') err.requestId = data.requestId;
+    console.error('[B-MAX central account API]', { action, httpStatus: response.status, code: err.code, requestId: err.requestId || null, error: String(err.message).slice(0, 160) });
+    throw err;
+  }
+  return action === 'diagnostics' ? data : (data.data || {});
 }
+
+// Safe, read-only probe for the Render -> Hostinger -> MySQL chain. The PHP
+// diagnostics action validates schema presence but returns no credentials,
+// customer rows, password hashes, API tokens or record counts here.
+const upstreamDiagnosticLastRequest = new Map<string, number>();
+router.get('/diagnostics/upstream', async (req: Request, res: Response) => {
+  const ip = String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 120);
+  const now = Date.now();
+  const previous = upstreamDiagnosticLastRequest.get(ip) || 0;
+  if (now - previous < 15000) {
+    return res.status(429).json({ success:false, code:'DIAGNOSTIC_RATE_LIMITED', error:'Please wait 15 seconds before running this account-server diagnostic again.' });
+  }
+  upstreamDiagnosticLastRequest.set(ip, now);
+  if (upstreamDiagnosticLastRequest.size > 1000) {
+    for (const [key, time] of upstreamDiagnosticLastRequest) if (now - time > 60000) upstreamDiagnosticLastRequest.delete(key);
+  }
+  try {
+    const result: any = await phpAccountRequest('diagnostics', {});
+    const sourceTables = result?.tables && typeof result.tables === 'object' ? result.tables : {};
+    const tables = Object.fromEntries(Object.entries(sourceTables).map(([name, value]: [string, any]) => [
+      name,
+      { exists: value?.exists === true, missingColumns: Array.isArray(value?.missingColumns) ? value.missingColumns : [] },
+    ]));
+    return res.json({
+      success:true,
+      upstreamReachable:true,
+      databaseConnection: result?.databaseConnection === 'ok' ? 'ok' : 'unknown',
+      schemaReady: result?.schemaReady === true,
+      tables,
+      requestId: typeof result?.requestId === 'string' ? result.requestId : uuidv4(),
+    });
+  } catch (err: any) {
+    const status = Number(err?.status || 503);
+    return res.status(status >= 400 && status < 600 ? status : 503).json({
+      success:false,
+      upstreamReachable:false,
+      code: String(err?.code || 'HOSTINGER_ACCOUNT_API_CHECK_FAILED'),
+      error: String(err?.message || 'Could not verify the Hostinger account API connection.'),
+      requestId: typeof err?.requestId === 'string' ? err.requestId : uuidv4(),
+    });
+  }
+});
 
 router.post('/register', async (req: Request, res: Response) => {
   try {
@@ -113,12 +200,14 @@ router.post('/login', async (req: Request, res: Response) => {
     console.error('[B-MAX account login]', {
       stage,
       httpStatus: Number(err?.status || 503),
+      code: typeof err?.code === 'string' ? err.code : null,
       requestId: typeof err?.requestId === 'string' ? err.requestId : null,
       error: String(err?.message || 'Sign-in failed').slice(0, 200),
     });
     res.status(Number(err?.status || 503)).json({
       success:false,
       error:err?.message || 'Sign-in failed. Check your email and password.',
+      ...(typeof err?.code === 'string' ? { code: err.code } : {}),
       ...(typeof err?.requestId === 'string' ? { requestId: err.requestId } : {}),
     });
   }

@@ -8,7 +8,7 @@ const router = Router();
 const now = () => new Date().toISOString();
 const uid = () => uuidv4();
 
-function ensureSchema() {
+export function ensureSchema() {
   db.exec(`
     CREATE TABLE IF NOT EXISTS stock_transfers (
       id TEXT PRIMARY KEY, firmId TEXT NOT NULL, transferNo TEXT NOT NULL,
@@ -37,7 +37,6 @@ function ensureSchema() {
     CREATE INDEX IF NOT EXISTS idx_inventory_batch_stock_lookup ON inventory_batch_stock(firmId,itemId,batchId,godownId);
   `);
 }
-ensureSchema();
 
 function negativeAllowed(firmId:string) { return getNegativeStockAllowed(firmId); }
 function adjustStore(firmId:string,itemId:string,godownId:string,delta:number,allowNegative:boolean,ts:string) {

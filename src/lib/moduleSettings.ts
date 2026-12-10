@@ -49,7 +49,9 @@ export interface ModuleSettings {
   allowNegativeStock: boolean;
   allowDuplicateItemCode: boolean;
   allowDuplicateItems: boolean;
+  allowDuplicateBarcode: boolean;
   gstPriceMode: 'exclusive' | 'inclusive';
+  counterBillingRateMode: 'sale' | 'mrp' | 'purchase';
   barcodeBillingEnabled: boolean;
   lastFiveTransactionsEnabled: boolean;
   notesDescriptionEnabled: boolean;
@@ -82,7 +84,9 @@ const FEATURE_DEFAULTS: ModuleSettings = {
   allowNegativeStock: false,
   allowDuplicateItemCode: false,
   allowDuplicateItems: false,
+  allowDuplicateBarcode: false,
   gstPriceMode: 'exclusive',
+  counterBillingRateMode: 'sale',
   barcodeBillingEnabled: true,
   lastFiveTransactionsEnabled: true,
   notesDescriptionEnabled: true,
@@ -96,7 +100,7 @@ const FEATURE_DEFAULTS: ModuleSettings = {
   serialNumberEnabled: true,
   itemNameEnabled: true,
   barcodeEnabled: true,
-  accessionCodeEnabled: true,
+  accessionCodeEnabled: false,
   netAmountEnabled: true,
   netRateEnabled: false,
   gstPercentageEnabled: true,
@@ -171,8 +175,10 @@ export function getModuleSettings(firmId: string, moduleKey: string): ModuleSett
     if (r.settingKey === 'sellingRateEnabled')   out.sellingRateEnabled   = r.settingValue === 'true';
     if (r.settingKey === 'allowDuplicateItemCode') out.allowDuplicateItemCode = r.settingValue === 'true';
     if (r.settingKey === 'allowDuplicateItems') out.allowDuplicateItems = r.settingValue === 'true';
+    if (r.settingKey === 'allowDuplicateBarcode') out.allowDuplicateBarcode = /^(true|1|yes|on)$/i.test(String(r.settingValue || '').trim());
     if (r.settingKey === 'allowNegativeStock') out.allowNegativeStock = /^(true|1|yes|on)$/i.test(String(r.settingValue || '').trim());
     if (r.settingKey === 'gstPriceMode') out.gstPriceMode = r.settingValue === 'inclusive' ? 'inclusive' : 'exclusive';
+    if (r.settingKey === 'counterBillingRateMode') out.counterBillingRateMode = ['mrp','purchase'].includes(String(r.settingValue)) ? r.settingValue : 'sale';
     if (r.settingKey === 'barcodeBillingEnabled') out.barcodeBillingEnabled = r.settingValue === 'true';
     if (r.settingKey === 'lastFiveTransactionsEnabled') out.lastFiveTransactionsEnabled = r.settingValue === 'true';
     if (r.settingKey === 'notesDescriptionEnabled') out.notesDescriptionEnabled = r.settingValue === 'true';
@@ -186,7 +192,6 @@ export function getModuleSettings(firmId: string, moduleKey: string): ModuleSett
     if (r.settingKey === 'serialNumberEnabled') out.serialNumberEnabled = r.settingValue === 'true';
     if (r.settingKey === 'itemNameEnabled') out.itemNameEnabled = r.settingValue === 'true';
     if (r.settingKey === 'barcodeEnabled') out.barcodeEnabled = r.settingValue === 'true';
-    if (r.settingKey === 'accessionCodeEnabled') out.accessionCodeEnabled = r.settingValue === 'true';
     if (r.settingKey === 'netAmountEnabled') out.netAmountEnabled = r.settingValue === 'true';
     if (r.settingKey === 'netRateEnabled') out.netRateEnabled = r.settingValue === 'true';
     if (r.settingKey === 'gstPercentageEnabled') out.gstPercentageEnabled = r.settingValue === 'true';
@@ -309,7 +314,7 @@ export const VISIBILITY_MODULES = [
   // HR / Payroll
   'employees', 'attendance', 'payroll',
   // Utilities & Tools
-  'utility_non_working_data', 'utility_data_backup', 'utility_merge_master', 'utility_invoice_design', 'utility_invoice_template', 'utility_barcode_template', 'utility_download_invoice_design', 'utility_recycle_bin', 'utility_import_method', 'utility_new_financial_year', 'utility_transaction_locking', 'utility_datasync_details', 'utility_tally_export', 'utility_export_import_manager',
+  'utility_non_working_data', 'utility_data_backup', 'utility_merge_master', 'utility_invoice_design', 'utility_invoice_template', 'utility_barcode_template', 'utility_download_invoice_design', 'utility_recycle_bin', 'utility_import_method', 'utility_new_financial_year', 'utility_transaction_locking', 'utility_tally_export', 'utility_export_import_manager',
 ] as const;
 
 export type VisibilityKey = typeof VISIBILITY_MODULES[number];

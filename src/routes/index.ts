@@ -58,6 +58,7 @@ router.use('/expense-ledgers', expenseLedgersRouter);
 router.use('/series', seriesRouter);
 router.use('/import', importRouter);
 router.use('/gst-registrations', gstRouter);
+router.use('/gst', gstRouter);
 router.use('/users', usersRouter);
 router.use('/sync', syncRouter);
 router.use('/batches', batchesRouter);

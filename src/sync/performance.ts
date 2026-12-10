@@ -4,6 +4,9 @@ export const SYNC_PERFORMANCE = Object.freeze({
   maxBatchBytes: 2 * 1024 * 1024,
   maxConcurrentTransfers: 2,
   requestTimeoutMs: 12_000,
+  // Hard ceiling for one LAN request including retries. Must stay well below the
+  // desktop UI's LAN wait time so an offline PC is reported as a clear error.
+  lanTotalBudgetMs: 20_000,
   retryBaseMs: 500,
   retryCapMs: 30_000,
   maxRetries: 6,

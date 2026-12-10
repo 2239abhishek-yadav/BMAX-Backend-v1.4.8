@@ -2,8 +2,14 @@ import { Router, Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../lib/db';
 import { validateGSTIN } from '../lib/validators';
+import { GST_TAX_CATEGORIES, GST_RATE_OPTIONS, GST_LEGACY_RATES } from '../lib/gst-tax-categories';
 
 const router = Router();
+
+// Canonical firm-independent GST rate/category catalogue used by UI, importers and reports.
+router.get('/tax-categories', (_req: Request, res: Response) => {
+  res.json({ success:true, data:{ rates:GST_RATE_OPTIONS, legacyRates:GST_LEGACY_RATES, categories:GST_TAX_CATEGORIES, apiVersion:1 } });
+});
 router.get('/', (req: Request, res: Response) => {
   try {
     const firmId = String(req.query.firmId || '');

@@ -4,6 +4,23 @@ import { db, ensureCashCustomer } from '../lib/db';
 import { validateGSTIN, validateMobile } from '../lib/validators';
 
 const router = Router();
+const DEFAULT_RATE_CONFIG = ['A','B','C','D','E','F','G','H'].map((key,i)=>({key,name:i===0?'Rate A':`Rate ${key}`,enabled:true}));
+router.get('/rate-configuration', (req:Request,res:Response)=>{
+  try { const firmId=String(req.query.firmId||'').trim(); if(!firmId)return res.status(400).json({error:'firmId required'});
+    const row:any=db.prepare("SELECT settingValue FROM firm_settings WHERE firmId=? AND settingType='rates' AND settingKey='rateConfiguration' ORDER BY updatedAt DESC LIMIT 1").get(firmId);
+    let data:any=DEFAULT_RATE_CONFIG; if(row?.settingValue){try{const v=JSON.parse(row.settingValue);if(Array.isArray(v)&&v.length===8)data=v;}catch{}}
+    res.json({success:true,data});
+  } catch { res.status(500).json({error:'Unable to load rate configuration'}); }
+});
+router.put('/rate-configuration', (req:Request,res:Response)=>{
+  try { const firmId=String(req.body.firmId||'').trim(); const rates=req.body.rates; if(!firmId||!Array.isArray(rates))return res.status(400).json({error:'firmId and rates required'});
+    const normalized=['A','B','C','D','E','F','G','H'].map(key=>{const x=rates.find((r:any)=>String(r.key).toUpperCase()===key)||{};return {key,name:String(x.name||`Rate ${key}`).trim().slice(0,32)||`Rate ${key}`,enabled:x.enabled===true||x.enabled===1};});
+    const id=uuidv4(), now=new Date().toISOString();
+    db.prepare("DELETE FROM firm_settings WHERE firmId=? AND settingType='rates' AND settingKey='rateConfiguration'").run(firmId);
+    db.prepare('INSERT INTO firm_settings(id,firmId,settingType,settingKey,settingValue,updatedAt) VALUES(?,?,?,?,?,?)').run(id,firmId,'rates','rateConfiguration',JSON.stringify(normalized),now);
+    res.json({success:true,data:normalized});
+  } catch { res.status(500).json({error:'Unable to save rate configuration'}); }
+});
 
 router.get('/', (req: Request, res: Response) => {
   try {
@@ -312,16 +329,17 @@ router.post('/', (req: Request, res: Response) => {
   try {
     const now = new Date().toISOString();
     const id = uuidv4();
-    let { firmId, name, type = 'customer', partyKind = 'B2B', partyCode, phone, email, gstin, pan, address, city, state, pincode, groupId, creditLimit = 0, creditDays = 15, openingBalance = 0, openingBalanceType = 'debit' } = req.body;
+    let { firmId, name, type = 'customer', partyKind = 'B2B', partyCode, phone, whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit = 0, creditDays = 15, openingBalance = 0, openingBalanceType = 'debit', balancingMethod = 'bill_by_bill', assignedRateKey = null } = req.body;
     if (!firmId || !name) return res.status(400).json({ error: 'firmId and name required' });
     partyKind = partyKind === 'B2C' ? 'B2C' : 'B2B';
-    if (partyKind === 'B2C') { type='customer'; email=null; gstin=null; pan=null; groupId=null; creditLimit=0; creditDays=0; openingBalance=0; }
+    if (partyKind === 'B2C') { type='customer'; email=null; gstin=null; pan=null; groupId=null; creditLimit=0; creditDays=0; openingBalance=0; assignedRateKey=null; }
     if (!partyCode) { const prefix=partyKind==='B2C'?'CUSTOMER-':'PARTY-'; const last=db.prepare("SELECT partyCode FROM parties WHERE firmId=? AND partyCode LIKE ? ORDER BY partyCode DESC LIMIT 1").get(firmId,`${prefix}%`) as any; const n=last?.partyCode?Number(String(last.partyCode).slice(prefix.length))+1:1; partyCode=`${prefix}${String(n).padStart(5,'0')}`; }
 
 
     if (partyKind !== 'B2C' && !String(state||'').trim()) return res.status(400).json({ error: 'State is required' });
     creditLimit = Math.max(0, Number(creditLimit) || 0);
     creditDays = Math.max(0, Math.min(3650, Math.floor(Number(creditDays) || 0)));
+    balancingMethod = balancingMethod === 'on_account' ? 'on_account' : 'bill_by_bill';
     const gstinCheck = validateGSTIN(gstin);
     if (!gstinCheck.valid) return res.status(400).json({ error: gstinCheck.error });
     gstin = gstinCheck.value;
@@ -334,7 +352,7 @@ router.post('/', (req: Request, res: Response) => {
       if (duplicate) return res.status(409).json({ error: 'This B2C customer phone number is already registered.' });
     }
 
-    db.prepare('INSERT INTO parties (id, firmId, name, type, partyKind, partyCode, phone, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType, isActive, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)').run(id, firmId, name, type, partyKind, partyCode, phone, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType === 'credit' ? 'credit' : 'debit', now, now);
+    db.prepare('INSERT INTO parties (id, firmId, name, type, partyKind, partyCode, phone, whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType, balancingMethod, assignedRateKey, isActive, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)').run(id, firmId, name, type, partyKind, partyCode, phone, whatsappNumber || null, alternateCode || null, relationCode || null, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType === 'credit' ? 'credit' : 'debit', balancingMethod, (partyKind==='B2B' && ['customer','both'].includes(type) && /^[A-H]$/.test(String(assignedRateKey||'')) ? String(assignedRateKey) : null), now, now);
     res.status(201).json({ success: true, data: db.prepare('SELECT * FROM parties WHERE id = ?').get(id) });
   } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
 });
@@ -356,12 +374,13 @@ router.put('/:id/opening-balance', (req: Request, res: Response) => {
 router.put('/:id', (req: Request, res: Response) => {
   try {
     const now = new Date().toISOString();
-    let { name, type, partyKind='B2B', partyCode, phone, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType='debit', isActive } = req.body;
+    let { name, type, partyKind='B2B', partyCode, phone, whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType='debit', balancingMethod = 'bill_by_bill', isActive, assignedRateKey = null } = req.body;
 
     creditLimit = Math.max(0, Number(creditLimit) || 0);
     creditDays = Math.max(0, Math.min(3650, Math.floor(Number(creditDays) || 0)));
+    balancingMethod = balancingMethod === 'on_account' ? 'on_account' : 'bill_by_bill';
     const gstinCheck = validateGSTIN(gstin);    partyKind = partyKind === 'B2C' ? 'B2C' : 'B2B';
-    if (partyKind === 'B2C') { type='customer'; email=null; gstin=null; pan=null; groupId=null; creditLimit=0; creditDays=0; openingBalance=0; }
+    if (partyKind === 'B2C') { type='customer'; email=null; gstin=null; pan=null; groupId=null; creditLimit=0; creditDays=0; openingBalance=0; assignedRateKey=null; }
     
     if (!gstinCheck.valid) return res.status(400).json({ error: gstinCheck.error });
     gstin = gstinCheck.value;
@@ -370,7 +389,7 @@ router.put('/:id', (req: Request, res: Response) => {
     if (!mobileCheck.valid) return res.status(400).json({ error: mobileCheck.error });
     phone = mobileCheck.value;
 
-    db.prepare('UPDATE parties SET name=?, type=?, partyKind=?, partyCode=?, phone=?, email=?, gstin=?, pan=?, address=?, city=?, state=?, pincode=?, groupId=?, creditLimit=?, creditDays=?, openingBalance=?, openingBalanceType=?, isActive=?, updatedAt=? WHERE id=?').run(name, type, partyKind, partyCode || null, phone, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType==='credit'?'credit':'debit', isActive ? 1 : 0, now, req.params.id);
+    db.prepare('UPDATE parties SET name=?, type=?, partyKind=?, partyCode=?, phone=?, whatsappNumber=?, alternateCode=?, relationCode=?, email=?, gstin=?, pan=?, address=?, city=?, state=?, pincode=?, groupId=?, creditLimit=?, creditDays=?, openingBalance=?, openingBalanceType=?, balancingMethod=?, assignedRateKey=?, isActive=?, updatedAt=? WHERE id=?').run(name, type, partyKind, partyCode || null, phone, whatsappNumber || null, alternateCode || null, relationCode || null, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType==='credit'?'credit':'debit', balancingMethod, (partyKind==='B2B' && ['customer','both'].includes(type) && /^[A-H]$/.test(String(assignedRateKey||'')) ? String(assignedRateKey) : null), isActive ? 1 : 0, now, req.params.id);
     res.json({ success: true, data: db.prepare('SELECT * FROM parties WHERE id = ?').get(req.params.id) });
   } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
 });
@@ -385,7 +404,7 @@ router.delete('/:id', (req: Request, res: Response) => {
       (SELECT COUNT(*) FROM expenses WHERE partyId=? AND firmId=?) expenses,
       (SELECT COUNT(*) FROM job_work_orders WHERE partyId=? AND firmId=?) jobWork,
       (SELECT COUNT(*) FROM crm_loyalty_ledger WHERE partyId=? AND firmId=?) loyalty`).get(party.id,party.firmId,party.id,party.firmId,party.id,party.firmId,party.id,party.firmId,party.id,party.firmId) as any;
-    const dependencyCount=Object.values(deps).reduce<number>((sum, value) => sum + Number(value ?? 0), 0)+(Math.abs(Number(party.openingBalance||0))>.005?1:0);
+    const dependencyCount=Object.values(deps as Record<string, unknown>).reduce<number>((sum, value) => sum + Number(value ?? 0), 0)+(Math.abs(Number(party.openingBalance||0))>.005?1:0);
     if(dependencyCount>0)return res.status(409).json({error:'Party cannot be deleted because it is linked to transactions, payments, expenses, job-work or loyalty records, or an opening balance.',data:{hasDependencies:true,dependencyCount,dependencies:deps,openingBalance:Number(party.openingBalance||0)}});
     const changed=db.prepare('UPDATE parties SET isActive=0,updatedAt=? WHERE id=? AND firmId=? AND COALESCE(isActive,1)=1').run(new Date().toISOString(),party.id,party.firmId);
     if(!changed.changes)return res.status(409).json({error:'Party is already inactive.'});
@@ -413,8 +432,12 @@ router.get('/:id/statement', (req: Request, res: Response) => {
 // balance-query failure cannot hide saved invoices from LAST 5 TRANSACTIONS.
 router.get('/:id/recent-transactions', (req: Request, res: Response) => {
   try {
-    const party = db.prepare('SELECT id, firmId, name FROM parties WHERE id = ?').get(req.params.id) as any;
-    if (!party) return res.status(404).json({ success: false, error: 'Party not found' });
+    // The access-control middleware runs before nested route params are populated.
+    // Require explicit firm context and bind the requested party to that firm.
+    const firmId = String(req.query.firmId || '').trim();
+    if (!firmId) return res.status(400).json({ success: false, error: 'firmId required', code: 'FIRM_CONTEXT_REQUIRED' });
+    const party = db.prepare('SELECT id, firmId, name FROM parties WHERE id = ? AND firmId = ?').get(req.params.id, firmId) as any;
+    if (!party) return res.status(404).json({ success: false, error: 'Party not found in the selected company' });
 
     // Older customer databases may be missing newer optional document columns.
     // Build the projection from the actual SQLite schema instead of allowing an
@@ -443,8 +466,11 @@ router.get('/:id/recent-transactions', (req: Request, res: Response) => {
     if (documentColumns.has('isDeleted')) predicates.push('COALESCE(d.isDeleted,0) = 0');
     if (documentColumns.has('status')) predicates.push("LOWER(COALESCE(d.status,'active')) NOT IN ('hold','draft','cancelled')");
 
-    const allowedTypes = ['sale_invoice','purchase_invoice','sale_return','purchase_return',
-      'sale_order','purchase_order','sale_quotation','delivery_challan','expense','other_income'];
+    const salesOnly = String(req.query.side || '').toLowerCase() === 'sales';
+    const allowedTypes = salesOnly
+      ? ['sale_invoice','sale_return','sale_order','sale_quotation','delivery_challan']
+      : ['sale_invoice','purchase_invoice','sale_return','purchase_return',
+         'sale_order','purchase_order','sale_quotation','delivery_challan','expense','other_income'];
     predicates.push(`d.documentType IN (${allowedTypes.map(() => '?').join(',')})`);
     params.push(...allowedTypes);
 
@@ -469,8 +495,22 @@ router.get('/:id/recent-transactions', (req: Request, res: Response) => {
     const recentTransactions = db.prepare(
       `SELECT ${projection} ${advanceProjection} FROM documents d WHERE ${predicates.join(' AND ')} ORDER BY ${order.join(', ')} LIMIT 5`
     ).all(...params);
+    // POS customer summary: lifetime billed sales value, excluding purchases.
+    // Reuse the same firm/party attribution rules as the transaction history.
+    const shoppingPredicates = ['d.firmId = ?', "d.documentType = 'sale_invoice'"];
+    const shoppingParams:any[] = [party.firmId];
+    if (documentColumns.has('isDeleted')) shoppingPredicates.push('COALESCE(d.isDeleted,0)=0');
+    if (documentColumns.has('status')) shoppingPredicates.push("LOWER(COALESCE(d.status,'active')) NOT IN ('hold','draft','cancelled')");
+    if (documentColumns.has('partyId')) {
+      shoppingPredicates.push(`(d.partyId = ? OR (${nameMatch}))`);
+      shoppingParams.push(party.id, party.name);
+    } else {
+      shoppingPredicates.push(nameMatch);
+      shoppingParams.push(party.name);
+    }
+    const totalShopping = Number((db.prepare(`SELECT COALESCE(SUM(COALESCE(d.total,0)),0) AS total FROM documents d WHERE ${shoppingPredicates.join(' AND ')}`).get(...shoppingParams) as any)?.total || 0);
 
-    return res.json({ success: true, data: { partyId: party.id, firmId: party.firmId, recentTransactions } });
+    return res.json({ success: true, data: { partyId: party.id, firmId: party.firmId, recentTransactions, totalShopping } });
   } catch (err: any) {
     console.error('[PartyRecentTransactions] Failed to load party history:', err?.message || err);
     return res.status(500).json({ success: false, error: 'Unable to load party transactions', detail: 'The operation could not be completed.' });
@@ -484,26 +524,44 @@ router.get('/:id/ledger', (req: Request, res: Response) => {
     if (!party) return res.status(404).json({ error: 'Party not found' });
 
     const docs = (db.prepare(
-      `SELECT id, documentType, documentNumber, documentDate as date, total, paidAmount, balanceAmount, status
-       FROM documents WHERE partyId = ? AND isDeleted = 0 AND status NOT IN ('hold','draft','cancelled') ORDER BY documentDate ASC, createdAt ASC`
-    ).all(req.params.id) as any[]).map(d => ({
-      ...d,
-      kind: 'document',
-      debit: ['sale_invoice', 'purchase_return'].includes(d.documentType) ? d.total : 0,
-      credit: ['purchase_invoice', 'sale_return'].includes(d.documentType) ? d.total : 0,
-    }));
+      `SELECT d.id, d.firmId, d.partyId, d.partyName, d.documentType, d.documentNumber,
+              d.documentDate as date, d.total, d.paidAmount, d.balanceAmount, d.status,
+              d.description, d.referenceDocumentId, d.createdAt, d.updatedAt
+       FROM documents d
+       WHERE d.firmId = ? AND COALESCE(d.isDeleted,0) = 0
+         AND LOWER(COALESCE(d.status,'active')) NOT IN ('hold','draft','cancelled')
+         AND d.documentType IN ('sale_invoice','purchase_invoice','sale_return','purchase_return')
+         AND (d.partyId = ? OR (LOWER(TRIM(COALESCE(d.partyName,''))) = LOWER(TRIM(?))
+           AND (SELECT COUNT(*) FROM parties p2 WHERE p2.firmId=d.firmId
+             AND LOWER(TRIM(p2.name))=LOWER(TRIM(d.partyName))) = 1))
+       ORDER BY d.documentDate ASC, COALESCE(d.createdAt,'') ASC, d.id ASC`
+    ).all(party.firmId, req.params.id, party.name) as any[]).map(d => {
+      const source = d.referenceDocumentId
+        ? db.prepare('SELECT documentNumber FROM documents WHERE id=? AND firmId=?').get(d.referenceDocumentId, party.firmId) as any
+        : null;
+      const isSaleReturn = d.documentType === 'sale_return';
+      const isPurchaseReturn = d.documentType === 'purchase_return';
+      return {
+        ...d,
+        kind: 'document',
+        reference: source?.documentNumber ? `Against ${source.documentNumber}` : '',
+        description: d.description || (isSaleReturn ? 'Sales Return / Credit Note' : isPurchaseReturn ? 'Purchase Return / Debit Note' : ''),
+        debit: ['sale_invoice', 'purchase_return'].includes(d.documentType) ? Number(d.total || 0) : 0,
+        credit: ['purchase_invoice', 'sale_return'].includes(d.documentType) ? Number(d.total || 0) : 0,
+      };
+    });
 
     const payments = (db.prepare(
-      `SELECT id, type, paymentDate as date, amount, paymentMethod, reference, description
-       FROM payments WHERE partyId = ? AND COALESCE(isDeleted,0)=0 ORDER BY paymentDate ASC, createdAt ASC`
-    ).all(req.params.id) as any[]).map(p => ({
+      `SELECT id, firmId, partyId, type, paymentDate as date, amount, paymentMethod, bankId, receiptNumber, reference, description, createdAt, updatedAt
+       FROM payments WHERE firmId = ? AND partyId = ? AND COALESCE(isDeleted,0)=0 ORDER BY paymentDate ASC, createdAt ASC, id ASC`
+    ).all(party.firmId, req.params.id) as any[]).map(p => ({
       ...p,
       kind: 'payment',
       debit: p.type === 'payment_out' ? p.amount : 0,
       credit: p.type === 'payment_in' ? p.amount : 0,
     }));
 
-    const entries = [...docs, ...payments].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    const entries = [...docs, ...payments].sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.id || '').localeCompare(String(b.id || '')));
     let running = party.openingBalanceType === 'credit' ? -(party.openingBalance || 0) : (party.openingBalance || 0);
     const ledger = entries.map(e => {
       running = +(running + e.debit - e.credit).toFixed(2);
@@ -512,23 +570,45 @@ router.get('/:id/ledger', (req: Request, res: Response) => {
 
     const outstandingBills = db.prepare(
       `SELECT id, documentType, documentNumber, documentDate, total, paidAmount, balanceAmount, status
-       FROM documents WHERE partyId = ? AND isDeleted = 0 AND documentType IN ('sale_invoice','purchase_invoice') AND balanceAmount > 0 AND status NOT IN ('cancelled','draft')
-       ORDER BY documentDate ASC, createdAt ASC`
-    ).all(req.params.id);
+       FROM documents d WHERE d.firmId = ? AND COALESCE(d.isDeleted,0) = 0
+         AND d.documentType IN ('sale_invoice','purchase_invoice') AND COALESCE(d.balanceAmount,0) > 0
+         AND LOWER(COALESCE(d.status,'active')) NOT IN ('cancelled','draft','hold')
+         AND (d.partyId = ? OR (LOWER(TRIM(COALESCE(d.partyName,''))) = LOWER(TRIM(?))
+           AND (SELECT COUNT(*) FROM parties p2 WHERE p2.firmId=d.firmId
+             AND LOWER(TRIM(p2.name))=LOWER(TRIM(d.partyName))) = 1))
+       ORDER BY d.documentDate ASC, COALESCE(d.createdAt,'') ASC, d.id ASC`
+    ).all(party.firmId, req.params.id, party.name);
 
     // Dedicated recent-document history. Do not derive LAST 5 from the mixed
     // document+payment ledger: a payment can otherwise push a valid invoice
-    // out of the five visible rows. This list is persisted in SQLite and is
-    // rebuilt every time the party is selected, so closing/reopening a bill
-    // cannot erase transaction history.
+    // out of the five visible rows. Scope by the party's firm, include every
+    // persisted sales/purchase document family, tolerate legacy NULL status,
+    // and recover older documents whose partyId was not saved but whose exact
+    // partyName was. The partyName fallback is restricted to blank partyId so
+    // ambiguous duplicate-name legacy rows are not attributed to either party.
     const recentTransactions = db.prepare(
-      `SELECT id, documentType, documentNumber, documentDate, total, paidAmount, balanceAmount, status, createdAt, updatedAt
+      `SELECT id, firmId, partyId, partyName, documentType, documentSubtype,
+              documentNumber, documentDate, total, subtotal, discountAmount,
+              taxAmount, roundOff, paidAmount, balanceAmount, status,
+              transactionType, paymentType, dueDate, description, createdAt, updatedAt
        FROM documents
-       WHERE partyId = ? AND isDeleted = 0 AND status NOT IN ('hold','draft','cancelled')
-         AND documentType IN ('sale_invoice','purchase_invoice','sale_return','purchase_return','sale_order','purchase_order','sale_quotation','delivery_challan','debit_note','credit_note')
-       ORDER BY documentDate DESC, createdAt DESC, id DESC
+       WHERE firmId = ?
+         AND COALESCE(isDeleted,0) = 0
+         AND LOWER(COALESCE(status,'active')) NOT IN ('hold','draft','cancelled')
+         AND (
+           partyId = ?
+           OR (COALESCE(TRIM(partyId),'') = ''
+               AND LOWER(TRIM(COALESCE(partyName,''))) = LOWER(TRIM(?))
+               AND (SELECT COUNT(*) FROM parties p2
+                    WHERE p2.firmId = documents.firmId
+                      AND LOWER(TRIM(p2.name)) = LOWER(TRIM(documents.partyName))) = 1)
+         )
+         AND documentType IN ('sale_invoice','purchase_invoice','sale_return','purchase_return',
+                              'sale_order','purchase_order','sale_quotation',
+                              'delivery_challan','expense','other_income')
+       ORDER BY documentDate DESC, COALESCE(createdAt,'') DESC, id DESC
        LIMIT 5`
-    ).all(req.params.id);
+    ).all(party.firmId, req.params.id, party.name);
 
     res.json({
       success: true,

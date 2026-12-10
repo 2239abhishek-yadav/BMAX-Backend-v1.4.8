@@ -1,3 +1,5 @@
+import { SYNC_PERFORMANCE, boundedBatchSize, retryDelayMs, runWithSyncPermit } from './performance';
+import { conflictPolicyFor, conflictReason } from './conflict-policy';
 import { db } from '../lib/db';
 import { getDeviceIdentity } from './device';
 import { enqueuePendingChanges, getSyncStats } from './queue';
@@ -13,7 +15,7 @@ function rowPayload(tableName: string, recordId: string) {
   return row || null;
 }
 
-export function listChanges(sinceVersion=0, limit=500) {
+export function listChanges(sinceVersion: number = 0, limit: number = SYNC_PERFORMANCE.batchSize) {
   const changes = db.prepare(`SELECT * FROM sync_changes WHERE version>? AND deviceId<>? ORDER BY version LIMIT ?`).all(sinceVersion, identity.deviceId, limit) as any[];
   return changes.map(c => ({ ...c, payload: c.operation === 'DELETE' ? null : rowPayload(c.tableName,c.recordId) }));
 }
@@ -48,14 +50,23 @@ function applyRemoteChange(change: any) {
     const known = db.prepare('SELECT 1 FROM firms WHERE id=?').get(change.firmId);
     if (!known) return { status:'conflict' };
   }
-  const existing = db.prepare(`SELECT * FROM sync_changes WHERE tableName=? AND recordId=? ORDER BY version DESC LIMIT 1`).get(change.tableName, change.recordId) as any;
-  if (existing && Number(existing.version) > Number(change.version) && existing.deviceId !== change.deviceId) {
-    const localPayload = existing.operation === 'DELETE' ? null : rowPayload(change.tableName, change.recordId);
-    db.prepare(`INSERT INTO sync_conflicts(id,firmId,gstRegistrationId,tableName,recordId,localChangeId,remoteChangeId,localVersion,remoteVersion,localPayload,remotePayload,createdAt) VALUES(lower(hex(randomblob(16))),?,?,?,?,?,?,?,?,?,?,?)`).run(
-      change.firmId || null, change.gstRegistrationId || null, change.tableName, change.recordId, existing.changeId, change.changeId, existing.version, change.version,
-      JSON.stringify(localPayload), JSON.stringify(change.payload), now
-    );
-    return { status:'conflict' };
+  const existing = db.prepare(`SELECT * FROM sync_changes WHERE tableName=? AND recordId=? AND COALESCE(firmId,'')=COALESCE(?,'') ORDER BY changedAt DESC,version DESC LIMIT 1`).get(change.tableName, change.recordId, change.firmId||null) as any;
+  const existingRecord = db.prepare(`SELECT * FROM ${change.tableName} WHERE id=?`).get(change.recordId) as any;
+  const remoteIsOlder = !!existing && existing.deviceId !== change.deviceId && (Date.parse(String(existing.changedAt||''))||0) > (Date.parse(String(change.changedAt||''))||0);
+  const policy=conflictPolicyFor(change.tableName);
+  const reason=conflictReason({tableName:change.tableName,operation:String(change.operation),existingRecord:!!existingRecord,samePayload:false,concurrentLocalEdit:!!existing&&existing.deviceId!==change.deviceId&&existing.syncStatus!=='SYNCED',remoteIsOlder,existingChangeFromOtherDevice:!!existing&&existing.deviceId!==change.deviceId});
+  if(reason){
+    const prior=db.prepare(`SELECT id FROM sync_conflicts WHERE remoteChangeId=? AND resolution='PENDING' LIMIT 1`).get(change.changeId) as any;
+    if(!prior){
+      const localPayload=existing?.operation==='DELETE'?null:rowPayload(change.tableName,change.recordId);
+      const conflictRow=db.prepare(`INSERT INTO sync_conflicts(id,firmId,gstRegistrationId,tableName,recordId,localChangeId,remoteChangeId,localVersion,remoteVersion,localPayload,remotePayload,createdAt,errorCode,errorMessage) VALUES(lower(hex(randomblob(16))),?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).get(change.firmId||null,change.gstRegistrationId||null,change.tableName,change.recordId,existing?.changeId||change.changeId,change.changeId,existing?.version||0,change.version,JSON.stringify(localPayload),JSON.stringify(change.payload),now,reason,`Held for controlled resolution by ${policy} policy.`) as {id?:string}|undefined;
+      const conflictId=String(conflictRow?.id||'');
+      if(!conflictId) throw new Error('Failed to create sync conflict record.');
+      const companyId=String(change.firmId||change.gstRegistrationId||'UNSCOPED');
+      db.prepare(`INSERT OR IGNORE INTO sync_event_conflicts(conflictId,companyId,entityType,entityId,localEventId,remoteEventId,conflictKind,localVersion,remoteVersion,detailsJson,createdAt) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(conflictId,companyId,change.tableName,change.recordId,String(existing?.changeId||change.changeId),String(change.changeId),reason,Number(existing?.version||0),Number(change.version||0),JSON.stringify({policy,sourceDeviceId:change.deviceId,sourceChangedAt:change.changedAt,sourcePayload:change.payload,sourceIntegrityHash:change.integrityHash||null}),now);
+      db.prepare(`INSERT INTO sync_conflict_audit(auditId,conflictId,companyId,entityType,entityId,sourceDeviceId,sourceEventId,sourceVersion,sourceOccurredAt,sourcePayload,sourceIntegrityHash,policy,decision,recordedAt) VALUES(lower(hex(randomblob(16))),?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(conflictId,companyId,change.tableName,change.recordId,String(change.deviceId),String(change.changeId),Number(change.version||0),String(change.changedAt),JSON.stringify(change.payload),change.integrityHash||null,policy,'HELD_PENDING_MANUAL_RESOLUTION',now);
+    }
+    return {status:'conflict'};
   }
 
   db.transaction(() => {
@@ -83,6 +94,7 @@ function applyRemoteChange(change: any) {
         change.firmId || null, change.gstRegistrationId || null, change.tableName, change.recordId, change.deviceId, change.changedAt, change.version
       );
     }
+    db.prepare(`INSERT INTO sync_entity_versions(companyId,entityType,entityId,revision,lastEventId,lastDeviceId,lastIntegrityHash,updatedAt) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(companyId,entityType,entityId) DO UPDATE SET revision=MAX(sync_entity_versions.revision,excluded.revision),lastEventId=excluded.lastEventId,lastDeviceId=excluded.lastDeviceId,lastIntegrityHash=excluded.lastIntegrityHash,updatedAt=excluded.updatedAt`).run(String(change.firmId||change.gstRegistrationId||'UNSCOPED'),change.tableName,change.recordId,Number(change.version||1),change.changeId,change.deviceId,change.integrityHash||null,now);
   })();
   return { status:'applied' };
 }
@@ -111,13 +123,13 @@ export function syncLocalQueue() {
   return getSyncStats();
 }
 
-export async function syncWithPeer(peer:{deviceId:string,host:string,port:number,deviceName?:string}) {
+async function syncWithPeerUnlocked(peer:{deviceId:string,host:string,port:number,deviceName?:string}) {
   const target=`LAN:${peer.deviceId}`; const current=db.prepare('SELECT * FROM sync_checkpoints WHERE deviceId=? AND target=?').get(identity.deviceId,target) as any;
   const since=Number(current?.lastPulledVersion||0); const base=`http://${peer.host}:${peer.port}/api/sync`;
   const lanHeaders:any={}; if(process.env.BMAX_LAN_SECRET) lanHeaders['x-bmax-lan-secret']=process.env.BMAX_LAN_SECRET;
-  const remoteRes=await fetch(`${base}/changes?since=${since}&limit=500`,{headers:lanHeaders}); const remote=await remoteRes.json() as any; if(!remoteRes.ok) throw new Error(remote.error||`Peer ${peer.deviceName} rejected changes`);
+  const remoteRes=await fetch(`${base}/changes?since=${since}&limit=${SYNC_PERFORMANCE.batchSize}`,{headers:lanHeaders}); const remote=await remoteRes.json() as any; if(!remoteRes.ok) throw new Error(remote.error||`Peer ${peer.deviceName} rejected changes`);
   const imported=importChanges(remote.data||[]);
-  const localRows=db.prepare(`SELECT * FROM sync_changes WHERE version>? AND deviceId=? ORDER BY version LIMIT 500`).all(Number(current?.lastPushedVersion||0),identity.deviceId) as any[];
+  const localRows=db.prepare(`SELECT * FROM sync_changes WHERE version>? AND deviceId=? ORDER BY version LIMIT ?`).all(Number(current?.lastPushedVersion||0),identity.deviceId,SYNC_PERFORMANCE.batchSize) as any[];
   const localChanges=localRows.map(c=>({...c,payload:c.operation==='DELETE'?null:rowPayload(c.tableName,c.recordId)}));
   if(localChanges.length){
     const push=await fetch(`${base}/changes/import`,{method:'POST',headers:{'Content-Type':'application/json',...lanHeaders},body:JSON.stringify({changes:localChanges})});
@@ -133,3 +145,7 @@ export async function syncWithPeer(peer:{deviceId:string,host:string,port:number
 
 
 
+
+export async function syncWithPeer(peer:{deviceId:string,host:string,port:number,deviceName?:string}) {
+  return runWithSyncPermit(() => syncWithPeerUnlocked(peer));
+}

@@ -1,4 +1,6 @@
 import express from 'express';
+import http from 'http';
+import { attachRealtimeSync } from './sync/realtime';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
@@ -11,7 +13,12 @@ import activationRouter from './routes/activation.routes';
 import addonRouter from './routes/addon.routes';
 import profileRouter from './routes/profile.routes';
 import cloudBackupRouter from './routes/cloud-backup.routes';
+import syncApiRouter from './routes/sync-api.routes';
 import { ensureCrmSchema } from './lib/crm';
+import { ensureRoundOffColumn } from './routes/counter-sales.routes';
+import { ensureSchema as ensureStockManagementSchema } from './routes/stock-management.routes';
+import { ensureSchema as ensureStockTransferSchema } from './routes/stock-transfer.routes';
+import { ensureSchema as ensureJobWorkSchema } from './routes/job-work.routes';
 import { accessControl } from './middleware/access-control';
 import { previewAddonActivation, activateAddon } from './lib/subscription';
 
@@ -91,7 +98,11 @@ app.use('/addons', activationRouter);
 app.use('/api/profile', profileRouter);
 // Customer cloud backups are authorized by a short-lived Hostinger account session.
 app.use('/api/cloud-backup', cloudBackupRouter);
+// Canonical public synchronization API. Legacy cloud-sync aliases remain temporarily
+// for already-shipped desktop builds; new builds use only /api/v1/sync.
+app.use('/api/v1/sync', syncApiRouter);
 app.use(accessControl);
+// AI document/chat gateway: validates the central account session and firm ownership before forwarding requests.
 app.use('/api', router);
 
 
@@ -116,6 +127,7 @@ app.get('/__bmax/diagnostics', (_req: express.Request, res: express.Response) =>
       login: ['POST /subscription/login', 'POST /api/subscription/login'],
       companyCreated: ['POST /subscription/company-created', 'POST /api/subscription/company-created'],
       plans: ['GET /subscription/plans', 'GET /api/subscription/plans'],
+      syncApiV1: ['GET /api/v1/sync/health', 'POST /api/v1/sync/devices/register', 'POST /api/v1/sync/exchange', 'POST /api/v1/sync/events/ack'],
     },
     accountServerConfigured: Boolean(String(process.env.BMAX_PHP_ACCOUNT_API_URL || '').trim() && String(process.env.BMAX_PHP_ACCOUNT_API_TOKEN || '').trim()),
     centralLicenseServerEnabled: String(process.env.BMAX_USE_CENTRAL_LICENSE_SERVER || '') === '1',
@@ -137,11 +149,68 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
   res.status(safeStatus).json({ error: safeStatus === 500 ? 'An unexpected error occurred. Please try again or contact B-MAX support.' : 'The request could not be completed.', code: safeStatus === 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR' });
 });
 
-// Initialize DB and start
+// Initialize DB and start. Render startup diagnostics include the exact SQL statement
+// that fails (never bound values), so a SQLite migration error cannot be reduced to
+// an opaque SQLITE_ERROR code in the deployment log.
+let startupPhase = 'database initialization';
+const dbDiagnostics: any = db as any;
+const originalExec = dbDiagnostics.exec.bind(dbDiagnostics);
+dbDiagnostics.exec = (sql: string) => {
+  try { return originalExec(sql); }
+  catch (error: any) {
+    console.error('[DB STARTUP SQL FAILURE] exec', { phase: startupPhase, code: error?.code, message: error?.message, sql: String(sql).slice(0, 4000) });
+    throw error;
+  }
+};
+const originalPrepare = dbDiagnostics.prepare.bind(dbDiagnostics);
+dbDiagnostics.prepare = (sql: string) => {
+  let statement: any;
+  try { statement = originalPrepare(sql); }
+  catch (error: any) {
+    console.error('[DB STARTUP SQL FAILURE] prepare', { phase: startupPhase, code: error?.code, message: error?.message, sql: String(sql).slice(0, 4000) });
+    throw error;
+  }
+  return new Proxy(statement, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== 'function' || !['run', 'get', 'all', 'iterate', 'pluck', 'bind', 'columns', 'raw', 'safeIntegers'].includes(String(property))) return value;
+      return (...args: any[]) => {
+        try { return value.apply(target, args); }
+        catch (error: any) {
+          console.error('[DB STARTUP SQL FAILURE] statement', { phase: startupPhase, method: String(property), code: error?.code, message: error?.message, sql: String(sql).slice(0, 4000) });
+          throw error;
+        }
+      };
+    }
+  });
+};
 try {
+  startupPhase = 'initializeDatabase';
+  console.log('[STARTUP] Beginning initializeDatabase');
   initializeDatabase();
+  // Route-specific tables must be created only after the core schema exists.
+  // Route modules are imported above, so these hooks must never run at module load.
+  ensureRoundOffColumn();
+  ensureStockManagementSchema();
+  ensureStockTransferSchema();
+  ensureJobWorkSchema();
   // Preserve customer document-format settings across startup and upgrades.
+  startupPhase = 'counter-sales schema';
+  console.log('[STARTUP] Beginning counter-sales schema');
+  ensureRoundOffColumn();
+  startupPhase = 'stock-management schema';
+  console.log('[STARTUP] Beginning stock-management schema');
+  ensureStockManagementSchema();
+  startupPhase = 'stock-transfer schema';
+  console.log('[STARTUP] Beginning stock-transfer schema');
+  ensureStockTransferSchema();
+  startupPhase = 'job-work schema';
+  console.log('[STARTUP] Beginning job-work schema');
+  ensureJobWorkSchema();
+  startupPhase = 'ensureCrmSchema';
+  console.log('[STARTUP] Beginning ensureCrmSchema');
   ensureCrmSchema();
+  startupPhase = 'server listen';
   // Render public web services must bind to 0.0.0.0.
   // Keep the packaged Electron/local backend bound to loopback.
   const HOST =
@@ -149,7 +218,9 @@ try {
       ? '0.0.0.0'
       : '127.0.0.1';
 
-  const server = app.listen(PORT, HOST, () => {
+  const server = http.createServer(app);
+  attachRealtimeSync(server);
+  server.listen(PORT, HOST, () => {
     const address = server.address();
     const actualPort = typeof address === 'object' && address ? address.port : PORT;
     console.log(`BMAX_BACKEND_READY:${actualPort}`);
@@ -162,7 +233,7 @@ try {
     throw err;
   });
 } catch (err) {
-  console.error('❌ Failed to initialize:', err);
+  console.error(`❌ Failed to initialize during ${startupPhase}:`, { code: (err as any)?.code, message: (err as any)?.message, stack: (err as any)?.stack || err });
   // This backend is loaded in-process by Electron in packaged builds.
   // Throw so the main process can show a visible startup error and log it.
   throw err;

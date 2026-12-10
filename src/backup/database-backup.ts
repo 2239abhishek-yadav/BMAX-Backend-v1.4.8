@@ -52,7 +52,7 @@ export function snapshotFirmDatabase(db:any, firmIdRaw:string, destinationRoot?:
       for(const table of ['subscription_state','subscription_addons']) if(tables.includes(table)) copy.exec(`DELETE FROM \`${table}\``);
       // Sync metadata is device-specific, not company business data. Do not
       // transfer another PC's queue, conflicts, tombstones, or device registry.
-      for(const table of ['sync_changes','sync_queue','sync_checkpoints','sync_conflicts','sync_tombstones','sync_files','sync_devices']){
+      for(const table of ['sync_changes','sync_queue','sync_checkpoints','sync_conflicts','sync_tombstones','sync_files','sync_devices','sync_cloud_outbox']){
         if(tables.includes(table)) copy.exec(`DELETE FROM \`${table}\``);
       }
       if(tables.includes('sync_settings')) copy.prepare('DELETE FROM sync_settings WHERE firmId<>? OR firmId IS NULL').run(firmId);

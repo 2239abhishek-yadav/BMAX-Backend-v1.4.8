@@ -59,7 +59,6 @@ export function ensureCrmSchema(){
     );
     CREATE INDEX IF NOT EXISTS idx_crm_approval_rules_firm ON crm_approval_rules(firmId, moduleKey, sequenceNo);
   `);
-  try { db.prepare('ALTER TABLE crm_loyalty_rules ADD COLUMN pointValue REAL DEFAULT 1').run(); } catch {}
   // Forward-compatible migrations for CRM tables created by earlier builds.
   // CREATE TABLE IF NOT EXISTS does not add columns to an existing installation.
   const ensureColumn = (table:string, column:string, ddl:string) => {
@@ -68,6 +67,7 @@ export function ensureCrmSchema(){
       if (!cols.some(c => c.name === column)) db.prepare(`ALTER TABLE ${table} ADD COLUMN ${ddl}`).run();
     } catch {}
   };
+  ensureColumn('crm_loyalty_rules','pointValue','pointValue REAL DEFAULT 1');
   ensureColumn('crm_leads','email','email TEXT');
   ensureColumn('crm_leads','company','company TEXT');
   ensureColumn('crm_leads','source','source TEXT');
