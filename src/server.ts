@@ -145,11 +145,50 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
   res.status(safeStatus).json({ error: safeStatus === 500 ? 'An unexpected error occurred. Please try again or contact B-MAX support.' : 'The request could not be completed.', code: safeStatus === 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR' });
 });
 
-// Initialize DB and start
+// Initialize DB and start. Render startup diagnostics include the exact SQL statement
+// that fails (never bound values), so a SQLite migration error cannot be reduced to
+// an opaque SQLITE_ERROR code in the deployment log.
+let startupPhase = 'database initialization';
+const dbDiagnostics: any = db as any;
+const originalExec = dbDiagnostics.exec.bind(dbDiagnostics);
+dbDiagnostics.exec = (sql: string) => {
+  try { return originalExec(sql); }
+  catch (error: any) {
+    console.error('[DB STARTUP SQL FAILURE] exec', { phase: startupPhase, code: error?.code, message: error?.message, sql: String(sql).slice(0, 4000) });
+    throw error;
+  }
+};
+const originalPrepare = dbDiagnostics.prepare.bind(dbDiagnostics);
+dbDiagnostics.prepare = (sql: string) => {
+  let statement: any;
+  try { statement = originalPrepare(sql); }
+  catch (error: any) {
+    console.error('[DB STARTUP SQL FAILURE] prepare', { phase: startupPhase, code: error?.code, message: error?.message, sql: String(sql).slice(0, 4000) });
+    throw error;
+  }
+  return new Proxy(statement, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== 'function' || !['run', 'get', 'all', 'iterate', 'pluck', 'bind', 'columns', 'raw', 'safeIntegers'].includes(String(property))) return value;
+      return (...args: any[]) => {
+        try { return value.apply(target, args); }
+        catch (error: any) {
+          console.error('[DB STARTUP SQL FAILURE] statement', { phase: startupPhase, method: String(property), code: error?.code, message: error?.message, sql: String(sql).slice(0, 4000) });
+          throw error;
+        }
+      };
+    }
+  });
+};
 try {
+  startupPhase = 'initializeDatabase';
+  console.log('[STARTUP] Beginning initializeDatabase');
   initializeDatabase();
   // Preserve customer document-format settings across startup and upgrades.
+  startupPhase = 'ensureCrmSchema';
+  console.log('[STARTUP] Beginning ensureCrmSchema');
   ensureCrmSchema();
+  startupPhase = 'server listen';
   // Render public web services must bind to 0.0.0.0.
   // Keep the packaged Electron/local backend bound to loopback.
   const HOST =
@@ -172,7 +211,7 @@ try {
     throw err;
   });
 } catch (err) {
-  console.error('❌ Failed to initialize:', err);
+  console.error(`❌ Failed to initialize during ${startupPhase}:`, { code: (err as any)?.code, message: (err as any)?.message, stack: (err as any)?.stack || err });
   // This backend is loaded in-process by Electron in packaged builds.
   // Throw so the main process can show a visible startup error and log it.
   throw err;
