@@ -112,12 +112,8 @@ export function initializeSyncSchema(db: any) {
       createdAt TEXT NOT NULL,
       updatedAt TEXT NOT NULL
     );
-    -- Required by the cloud-sync queue, backup snapshots, and the indexes below.
-    -- Keep this table aligned with the desktop/backend schema.
-    CREATE TABLE IF NOT EXISTS sync_cloud_outbox (
-      changeId TEXT PRIMARY KEY,
-      createdAt TEXT NOT NULL
-    );
+    -- NOTE: sync_cloud_outbox is not part of this database generation's
+    -- canonical event ledger. Do not create a partial shadow table here.
     CREATE TABLE IF NOT EXISTS sync_runtime (
       id INTEGER PRIMARY KEY CHECK(id=1),
       suppressTriggers INTEGER NOT NULL DEFAULT 0,
