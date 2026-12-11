@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
 import { Router, Request, Response } from 'express';
+import { randomUUID } from 'node:crypto';
 
 const router = Router();
 
@@ -13,11 +14,11 @@ function hostingerEndpointAndToken() {
   return { endpoint, token };
 }
 
-async function callHostinger(payload: Record<string, any>) {
+async function callHostinger(payload: Record<string, any>, requestId = randomUUID()) {
   const { endpoint, token } = hostingerEndpointAndToken();
   const response = await fetch(endpoint, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-bmax-api-token': token },
+    headers: { 'content-type': 'application/json', 'x-bmax-api-token': token, 'x-bmax-request-id': requestId },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(120000),
   });
@@ -25,22 +26,25 @@ async function callHostinger(payload: Record<string, any>) {
   if (!response.ok || result?.success !== true) {
     const e: any = new Error(result?.error || `Hostinger backup API returned HTTP ${response.status}`);
     e.status = response.status >= 400 && response.status < 600 ? response.status : 502;
+    e.code = String(result?.code || 'BMAX_ACCOUNT_STORAGE_ERROR');
     if (typeof result?.requestId === 'string') e.requestId = result.requestId;
+    if (result?.diagnostic && typeof result.diagnostic === 'object') e.diagnostic = result.diagnostic;
     throw e;
   }
-  return result.data;
+  return result.data ?? result;
 }
 
 // Forward the incoming SQLite request as a stream. This deliberately avoids
 // Buffer.toString('base64') + JSON.stringify(), which creates multiple large
 // heap allocations and caused Render's Node.js process to run out of memory.
-async function callHostingerBackupStream(req: Request, session: ReturnType<typeof sessionDetails>, backupType: string, deviceName: string) {
+async function callHostingerBackupStream(req: Request, session: ReturnType<typeof sessionDetails>, backupType: string, deviceName: string, requestId = randomUUID()) {
   const { endpoint, token } = hostingerEndpointAndToken();
   const streamRequestInit = {
     method: 'POST',
     headers: {
       'content-type': 'application/octet-stream',
       'x-bmax-api-token': token,
+      'x-bmax-request-id': requestId,
       'x-bmax-backup-stream': '1',
       'x-bmax-account-session': session.accountSessionToken,
       'x-bmax-user-email': session.email,
@@ -59,7 +63,9 @@ async function callHostingerBackupStream(req: Request, session: ReturnType<typeo
   if (!response.ok || result?.success !== true) {
     const e: any = new Error(result?.error || `Hostinger backup API returned HTTP ${response.status}`);
     e.status = response.status >= 400 && response.status < 600 ? response.status : 502;
+    e.code = String(result?.code || 'BMAX_ACCOUNT_STORAGE_ERROR');
     if (typeof result?.requestId === 'string') e.requestId = result.requestId;
+    if (result?.diagnostic && typeof result.diagnostic === 'object') e.diagnostic = result.diagnostic;
     throw e;
   }
   return result.data;
@@ -86,24 +92,41 @@ function reportHostingerFailure(action: string, err: any, res: Response) {
     action,
     httpStatus: status,
     requestId: typeof err?.requestId === 'string' ? err.requestId : null,
+    code: String(err?.code || 'HOSTINGER_ACCOUNT_API_ERROR'),
+    diagnostic: err?.diagnostic && typeof err.diagnostic === 'object' ? err.diagnostic : undefined,
     error: String(err?.message || 'Hostinger account API request failed').slice(0, 200),
   });
   return res.status(status >= 400 && status < 600 ? status : 502).json({
     success: false,
     error: err?.message || 'Hostinger account API request failed.',
+    code: String(err?.code || 'HOSTINGER_ACCOUNT_API_ERROR'),
     ...(typeof err?.requestId === 'string' ? { requestId: err.requestId } : {}),
+    ...(err?.diagnostic && typeof err.diagnostic === 'object' ? { diagnostic: err.diagnostic } : {}),
   });
 }
+
+// Explicit deployment/readiness probe for the Hostinger durable backup store.
+// This verifies the real PHP/MySQL schema and backup storage configuration.
+router.get('/health', async (_req: Request, res: Response) => {
+  const requestId = randomUUID();
+  try {
+    const data = await callHostinger({ action: 'diagnostics' }, requestId);
+    const backupTable = data?.tables?.bmax_customer_backups;
+    const ready = data?.databaseConnection === 'ok' && backupTable?.exists === true && Array.isArray(backupTable?.missingColumns) && backupTable.missingColumns.length === 0 && data?.backupStorageConfigured === true;
+    return res.status(ready ? 200 : 503).json({ success: ready, service: 'bmax-cloud-backup', durableStore: data?.databaseConnection || 'unknown', backupStorageConfigured: data?.backupStorageConfigured === true, backupTable, requestId: data?.requestId || requestId });
+  } catch (err: any) { return reportHostingerFailure('backup_readiness', err, res); }
+});
 
 router.post('/upload', async (req: Request, res: Response) => {
   try {
     const session = sessionDetails(req);
+    const requestId = randomUUID();
     if (!req.is('application/x-bmax-cloud-backup')) return res.status(415).json({ success:false, error:'Cloud backup upload must use the binary backup content type.' });
     const contentLength = Number(req.headers['content-length'] || 0);
     if (contentLength > 0 && contentLength < 100) return res.status(400).json({ success:false, error:'A valid SQLite backup file is required.' });
     const backupType = String(req.headers['x-bmax-cloud-sync'] || '') === '1' ? 'autosync' : 'manual';
     const deviceName = String(req.headers['x-bmax-device-name'] || 'B-MAX desktop').slice(0,120);
-    const data = await callHostingerBackupStream(req, session, backupType, deviceName);
+    const data = await callHostingerBackupStream(req, session, backupType, deviceName, requestId);
     return res.status(201).json({ success:true, data });
   } catch (err:any) { return reportHostingerFailure('backup_upload', err, res); }
 });
@@ -136,7 +159,7 @@ router.get('/:backupId/download', async (req: Request, res: Response) => {
     const { endpoint, token } = hostingerEndpointAndToken();
     const response = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'content-type':'application/json', 'x-bmax-api-token':token, 'x-bmax-backup-download-stream':'1' },
+      headers: { 'content-type':'application/json', 'x-bmax-api-token':token, 'x-bmax-request-id':randomUUID(), 'x-bmax-backup-download-stream':'1' },
       body: JSON.stringify({ action:'backup_download', accountSessionToken:session.accountSessionToken, email:session.email, firmId:session.firmId, backupId }),
       signal: AbortSignal.timeout(300000),
     });
@@ -144,7 +167,9 @@ router.get('/:backupId/download', async (req: Request, res: Response) => {
       const detail:any = await response.json().catch(()=>({}));
       const err:any = new Error(detail?.error || `Hostinger backup download returned HTTP ${response.status}`);
       err.status = response.status;
+      err.code = String(detail?.code || 'BMAX_ACCOUNT_STORAGE_ERROR');
       if (typeof detail?.requestId === 'string') err.requestId = detail.requestId;
+      if (detail?.diagnostic && typeof detail.diagnostic === 'object') err.diagnostic = detail.diagnostic;
       throw err;
     }
     if (!response.body || !String(response.headers.get('content-type')||'').includes('application/vnd.sqlite3')) {

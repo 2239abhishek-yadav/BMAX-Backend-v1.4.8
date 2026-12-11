@@ -128,6 +128,7 @@ app.get('/__bmax/diagnostics', (_req: express.Request, res: express.Response) =>
       companyCreated: ['POST /subscription/company-created', 'POST /api/subscription/company-created'],
       plans: ['GET /subscription/plans', 'GET /api/subscription/plans'],
       syncApiV1: ['GET /api/v1/sync/health', 'POST /api/v1/sync/devices/register', 'POST /api/v1/sync/exchange', 'POST /api/v1/sync/events/ack'],
+      cloudBackup: ['GET /api/cloud-backup/health', 'POST /api/cloud-backup/upload', 'GET /api/cloud-backup/list', 'GET /api/cloud-backup/:backupId/download', 'DELETE /api/cloud-backup/:backupId'],
     },
     accountServerConfigured: Boolean(String(process.env.BMAX_PHP_ACCOUNT_API_URL || '').trim() && String(process.env.BMAX_PHP_ACCOUNT_API_TOKEN || '').trim()),
     centralLicenseServerEnabled: String(process.env.BMAX_USE_CENTRAL_LICENSE_SERVER || '') === '1',

@@ -14,7 +14,7 @@ const router = Router();
 // Theme selection is persisted server-side per firm. The renderer may cache the
 // last selection locally for the pre-login screen, but once a firm is loaded the
 // backend value becomes the source of truth.
-const THEME_MODES = ['ultra', 'dark', 'unique'];
+const THEME_MODES = ['ultra', 'dark', 'unique', 'violet', 'green', 'sunset'];
 
 router.get('/:firmId/theme', (req: Request, res: Response) => {
   try {

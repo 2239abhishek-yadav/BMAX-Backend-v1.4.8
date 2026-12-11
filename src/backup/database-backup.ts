@@ -1,6 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import Database from 'better-sqlite3';
+import { BACKUP_IMPLICIT_RELATIONS } from './backup-relations';
+import { createBackupIntegrityManifest, verifyBackupIntegrityManifest } from './backup-integrity';
 
 function safeFileNameStamp(){ return new Date().toISOString().replace(/[:.]/g,'-'); }
 
@@ -25,7 +27,13 @@ export function snapshotFirmDatabase(db:any, firmIdRaw:string, destinationRoot?:
   let copy:any=null;
   try {
     copy=new Database(snapshot.path);
-    copy.pragma('foreign_keys = ON');
+    // Tenant isolation deletes rows from several related tables. SQLite enforces
+    // immediate FK checks in statement order when enabled, which can reject a
+    // valid child/parent pruning sequence. Disable enforcement ONLY on this
+    // disposable snapshot while pruning, then remove orphaned dependent rows
+    // and run a full foreign_key_check before accepting the file. The live DB
+    // is never modified and the exported snapshot is rejected if any FK remains.
+    copy.pragma('foreign_keys = OFF');
     const firm=copy.prepare('SELECT id,name FROM firms WHERE id=?').get(firmId) as any;
     if(!firm) throw new Error('The selected company does not exist on this PC. Refresh the company list and try again.');
     const tables=(copy.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as any[]).map(x=>String(x.name));
@@ -52,7 +60,7 @@ export function snapshotFirmDatabase(db:any, firmIdRaw:string, destinationRoot?:
       for(const table of ['subscription_state','subscription_addons']) if(tables.includes(table)) copy.exec(`DELETE FROM \`${table}\``);
       // Sync metadata is device-specific, not company business data. Do not
       // transfer another PC's queue, conflicts, tombstones, or device registry.
-      for(const table of ['sync_changes','sync_queue','sync_checkpoints','sync_conflicts','sync_tombstones','sync_files','sync_devices','sync_cloud_outbox']){
+      for(const table of ['sync_changes','sync_queue','sync_checkpoints','sync_conflicts','sync_tombstones','sync_files','sync_devices']){
         if(tables.includes(table)) copy.exec(`DELETE FROM \`${table}\``);
       }
       if(tables.includes('sync_settings')) copy.prepare('DELETE FROM sync_settings WHERE firmId<>? OR firmId IS NULL').run(firmId);
@@ -60,16 +68,58 @@ export function snapshotFirmDatabase(db:any, firmIdRaw:string, destinationRoot?:
       copy.prepare('DELETE FROM firms WHERE id<>?').run(firmId);
     });
     tx();
+
+    // Legacy child tables without firmId and without declared SQLite foreign
+    // keys must also be isolated. Their relationship map is explicit and shared
+    // with restore. Prune only rows whose referenced parent ID is absent from
+    // this selected-firm snapshot; never touch the live database.
+    const quote=(value:string)=>'`'+value.replace(/`/g,'``')+'`';
+    for(let pass=0; pass<Math.max(2,tables.length*2); pass++){
+      let removed=0;
+      for(const childTable of tables){
+        if(!columns.get(childTable)?.has('firmId')){
+          for(const [childColumn,parentTable] of Object.entries(BACKUP_IMPLICIT_RELATIONS)){
+            if(!columns.get(childTable)?.has(childColumn) || !tables.includes(parentTable)) continue;
+            const sql=`DELETE FROM ${quote(childTable)} WHERE ${quote(childColumn)} IS NOT NULL AND ${quote(childColumn)} NOT IN (SELECT id FROM ${quote(parentTable)})`;
+            const result=copy.prepare(sql).run();
+            removed+=Number(result.changes||0);
+          }
+        }
+        const fks=copy.prepare(`PRAGMA foreign_key_list(${quote(childTable)})`).all() as any[];
+        const groups=new Map<number,any[]>();
+        for(const fk of fks){ const list=groups.get(Number(fk.id))||[]; list.push(fk); groups.set(Number(fk.id),list); }
+        for(const group of groups.values()){
+          const parent=String(group[0].table||'');
+          if(!parent || !tables.includes(parent)) continue;
+          const parentInfo=copy.prepare(`PRAGMA table_info(${quote(parent)})`).all() as any[];
+          const primaryKeys=parentInfo.filter(col=>Number(col.pk)>0).sort((a,b)=>Number(a.pk)-Number(b.pk));
+          const pairs=group.map(fk=>({child:String(fk.from||''),parent:String(fk.to||'') || String(primaryKeys[Number(fk.seq)||0]?.name||'')}));
+          if(pairs.some(pair=>!pair.child || !pair.parent)) continue;
+          const allPresent=pairs.map(pair=>`${quote(pair.child)} IS NOT NULL`).join(' AND ');
+          const match=pairs.map(pair=>`p.${quote(pair.parent)} = c.${quote(pair.child)}`).join(' AND ');
+          const sql=`DELETE FROM ${quote(childTable)} AS c WHERE ${allPresent} AND NOT EXISTS (SELECT 1 FROM ${quote(parent)} AS p WHERE ${match})`;
+          const result=copy.prepare(sql).run(); removed+=Number(result.changes||0);
+        }
+      }
+      if(!removed) break;
+    }
+    copy.pragma('foreign_keys = ON');
     const firmsLeft=copy.prepare('SELECT id,name FROM firms').all() as any[];
     if(firmsLeft.length!==1 || String(firmsLeft[0].id)!==firmId) throw new Error('Company backup isolation check failed.');
     const integrity=copy.pragma('integrity_check') as any[];
     if(!integrity.length || String(integrity[0].integrity_check).toLowerCase()!=='ok') throw new Error('Company backup integrity check failed.');
     const fk=copy.pragma('foreign_key_check') as any[];
-    if(fk.length) throw new Error('Company backup contains unresolved database relationships; backup was not accepted.');
+    if(fk.length){ const first=fk[0]; throw new Error(`Company backup relationship check failed in table ${String(first.table||'unknown')} (row ${String(first.rowid??'unknown')}, parent ${String(first.parent||'unknown')}). Backup was not uploaded.`); }
+    // Seal the final isolated snapshot only after every tenant-pruning pass and
+    // integrity check has completed. Restore can then detect missing or altered
+    // rows before importing any business data.
+    createBackupIntegrityManifest(copy);
+    const manifestCheck=verifyBackupIntegrityManifest(copy);
+    if(!manifestCheck.verified) throw new Error('Company backup SHA-256 manifest verification failed.');
     copy.pragma('wal_checkpoint(TRUNCATE)');
     copy.exec('VACUUM');
     copy.close(); copy=null;
-    return {created:true,path:snapshot.path,size:fs.statSync(snapshot.path).size,firmId,firmName:String(firm.name)};
+    return {created:true,verified:true,path:snapshot.path,size:fs.statSync(snapshot.path).size,firmId,firmName:String(firm.name)};
   } catch(error){
     if(copy) try{copy.close()}catch{}
     try{fs.rmSync(snapshot.path,{force:true})}catch{}
