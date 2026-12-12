@@ -47,8 +47,10 @@ async function callDurableStore(action: string, body: Record<string, unknown>, r
 function sendError(res: Response, error: any, requestId: string, stage: string) {
   const status = Number(error?.status || 502);
   const safeStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502;
-  console.error('[B-MAX Sync API]', { requestId, stage, status: safeStatus, code: String(error?.code || 'SYNC_API_ERROR'), message: String(error?.message || 'Synchronization request failed').slice(0, 240), upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, upstreamDiagnostic: error?.upstreamDiagnostic });
-  return res.status(safeStatus).json({ success: false, error: String(error?.message || 'Synchronization request failed.'), code: String(error?.code || 'SYNC_API_ERROR'), requestId, stage, upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, diagnostic: error?.upstreamDiagnostic });
+  const quotaLimited = String(error?.code || '') === 'BMAX_DB_CONNECTION_QUOTA_EXCEEDED';
+  if (quotaLimited) res.setHeader('Retry-After', '3600');
+  console.error('[B-MAX Sync API]', { requestId, stage, status: quotaLimited ? 503 : safeStatus, code: String(error?.code || 'SYNC_API_ERROR'), message: String(error?.message || 'Synchronization request failed').slice(0, 240), upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, upstreamDiagnostic: error?.upstreamDiagnostic });
+  return res.status(quotaLimited ? 503 : safeStatus).json({ success: false, error: quotaLimited ? 'Cloud storage is temporarily rate-limited by the hosting database. Your local changes are safe and queued; retry after the hosting limit resets.' : String(error?.message || 'Synchronization request failed.'), code: String(error?.code || 'SYNC_API_ERROR'), retryAfterSeconds: quotaLimited ? 3600 : undefined, requestId, stage, upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, diagnostic: error?.upstreamDiagnostic });
 }
 
 // Readiness verifies the actual persistent MySQL/account store, not merely that
@@ -90,12 +92,8 @@ router.post('/exchange', async (req: Request, res: Response) => {
     if (ids.some(id => id !== deviceId)) return res.status(400).json({ success: false, error: 'Every event in a batch must originate from the authenticated device.', code: 'DEVICE_IDENTITY_MISMATCH', requestId });
     // Company metadata registration is folded into the same public exchange
     // request so the desktop has no second account endpoint dependency.
-    if (req.body?.registerCompany === true) {
-      const firmName = String(req.body?.firmName || '').trim();
-      const company = req.body?.company && typeof req.body.company === 'object' ? req.body.company : {};
-      if (!firmName || firmName.length > 200) return res.status(400).json({ success: false, error: 'A valid company name is required for initial synchronization.', code: 'INVALID_COMPANY_METADATA', requestId });
-      await callDurableStore('company', { ...identity, firmName, company }, requestId);
-    }
+    // Company registration is folded into the same PHP sync_exchange request;
+    // do not open a second Hostinger MySQL connection for every manual sync.
     const data: any = await callDurableStore('sync_exchange', { ...identity, deviceId, cursor, baselineCursor, changes }, requestId);
     // Only wake other company devices after the durable MySQL transaction has
     // accepted the event IDs. WebSocket frames contain IDs/cursor, never payloads.

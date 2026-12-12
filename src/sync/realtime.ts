@@ -18,12 +18,6 @@ async function validateSession(email:string,accountSessionToken:string,firmId:st
   const result:any=await response.json().catch(()=>({}));
   if(!response.ok||result?.success!==true) throw new Error('Cloud session or company authorization failed.');
 }
-async function persistAcknowledgement(peer:Peer,changeId:string) {
-  const {endpoint,token}=cloudConfig();
-  const response=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json','x-bmax-api-token':token},body:JSON.stringify({action:'sync_ack',email:peer.email,accountSessionToken:peer.accountSessionToken,firmId:peer.firmId,deviceId:peer.deviceId,changeIds:[changeId]}),signal:AbortSignal.timeout(10000)});
-  const result:any=await response.json().catch(()=>({}));
-  if(!response.ok||result?.success!==true) throw new Error('Cloud acknowledgement was not persisted.');
-}
 export function attachRealtimeSync(server:http.Server) {
   const wss=new WebSocketServer({noServer:true,perMessageDeflate:false,maxPayload:16*1024});
   server.on('upgrade',(request,socket,head)=>{
@@ -59,8 +53,11 @@ export function attachRealtimeSync(server:http.Server) {
       if(message?.type==='ping') ws.send(JSON.stringify({type:'pong',serverTime:new Date().toISOString()}));
       // Client acknowledgements are telemetry only; local SQLite checkpoints remain authoritative.
       if(message?.type==='sync.ack' && message.firmId===peer.firmId && message.deviceId===peer.deviceId && typeof message.changeId==='string' && message.changeId.length<=128) {
-        try{await persistAcknowledgement(peer,message.changeId);ws.send(JSON.stringify({type:'sync.ack.received',changeId:message.changeId,persisted:true}));}
-        catch{ws.send(JSON.stringify({type:'sync.ack.failed',changeId:message.changeId}));}
+        // WebSocket ACK is telemetry only. Durable delivery ACKs are already
+        // committed in bounded batches by /api/v1/sync/events/ack after SQLite
+        // import. Persisting each socket ACK separately created one PHP/MySQL
+        // connection per change and exhausted shared-host hourly limits.
+        ws.send(JSON.stringify({type:'sync.ack.received',changeId:message.changeId,persisted:false}));
       }
     });
     ws.on('close',()=>{clearTimeout(authTimer);if(peer)peers.delete(peer);});
