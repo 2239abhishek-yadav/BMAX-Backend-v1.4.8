@@ -30,7 +30,7 @@ const PORT = Number(process.env.PORT || 4100);
 // Middleware
 const allowedCorsOrigins = new Set(['http://127.0.0.1:3000', 'http://localhost:3000', 'http://127.0.0.1:4100', 'http://localhost:4100', 'null']);
 app.use(cors({ origin: (origin, callback) => {
-  // B-MAX is a loopback desktop backend. Allow the packaged file:// renderer
+  // BizzPro is a loopback desktop backend. Allow the packaged file:// renderer
   // (Origin: null) and local development only; never expose API CORS to arbitrary websites.
   if (!origin || allowedCorsOrigins.has(origin)) return callback(null, true);
   return callback(new Error('CORS origin not allowed'));
@@ -109,7 +109,7 @@ app.use('/api', router);
 // Health check
 app.get('/', (req, res) => {
   res.json({
-    name: 'B-MAX',
+    name: 'BizzPro',
     status: 'running',
     version: packageJson.version,
     time: new Date().toISOString(),
@@ -119,7 +119,7 @@ app.get('/', (req, res) => {
 // Safe diagnostics endpoint for deployment checks. Never return tokens, passwords, or DB credentials.
 app.get('/__bmax/diagnostics', (_req: express.Request, res: express.Response) => {
   res.json({
-    name: 'B-MAX',
+    name: 'BizzPro',
     status: 'running',
     version: packageJson.version,
     routes: {
@@ -147,7 +147,7 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
   const safeStatus = Number.isInteger(status) && status >= 400 && status < 500 ? status : 500;
   // Keep implementation details in server logs only; never expose stack, paths or SQL.
   console.error('[API] Request failed:', { method: req.method, path: req.path, status: safeStatus, error: err?.stack || err?.message || String(err) });
-  res.status(safeStatus).json({ error: safeStatus === 500 ? 'An unexpected error occurred. Please try again or contact B-MAX support.' : 'The request could not be completed.', code: safeStatus === 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR' });
+  res.status(safeStatus).json({ error: safeStatus === 500 ? 'An unexpected error occurred. Please try again or contact BizzPro support.' : 'The request could not be completed.', code: safeStatus === 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR' });
 });
 
 // Initialize DB and start. Render startup diagnostics include the exact SQL statement
@@ -225,10 +225,10 @@ try {
     const address = server.address();
     const actualPort = typeof address === 'object' && address ? address.port : PORT;
     console.log(`BMAX_BACKEND_READY:${actualPort}`);
-    console.log(`✅ B-MAX Server running at http://${HOST}:${actualPort}`);
+    console.log(`✅ BizzPro Server running at http://${HOST}:${actualPort}`);
   });
   server.on('error', (err) => {
-    console.error('❌ B-MAX Server listen error:', err);
+    console.error('❌ BizzPro Server listen error:', err);
     // Let Electron's startup handler surface the real error instead of
     // silently terminating the entire packaged application.
     throw err;

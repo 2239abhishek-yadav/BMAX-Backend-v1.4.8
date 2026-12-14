@@ -415,7 +415,7 @@ router.get('/dashboard', (req: Request, res: Response) => {
         profit: periodProfit
       }
     });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Dashboard drill-down details. All values are scoped to the same firm and period
@@ -552,7 +552,7 @@ router.get('/dashboard-details', (req: Request, res: Response) => {
     }
 
     return res.status(400).json({ error:'Unknown dashboard detail type' });
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Top 5 Selling Items (by quantity sold, within the selected date range)
@@ -579,7 +579,7 @@ router.get('/top-items', (req: Request, res: Response) => {
 
     const ranked = (rows as any[]).map((r, i) => ({ rank: i + 1, ...r }));
     res.json({ success: true, data: ranked });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Top 5 Transactions (by total value, within the selected date range, across sale + purchase docs)
@@ -600,7 +600,7 @@ router.get('/top-transactions', (req: Request, res: Response) => {
 
     const ranked = (rows as any[]).map((r, i) => ({ rank: i + 1, ...r }));
     res.json({ success: true, data: ranked });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Top clients by sales value in the selected period
@@ -612,7 +612,7 @@ router.get('/top-clients', (req: Request, res: Response) => {
     const params:any[]=[firmId]; if(startDate&&endDate) params.push(startDate,endDate); params.push(Number(limit));
     const rows=db.prepare(`SELECT d.partyId, d.partyName, SUM(d.total) AS total, COUNT(*) AS invoiceCount FROM documents d WHERE d.firmId=? AND d.documentType='sale_invoice' AND d.isDeleted=0 AND d.status NOT IN ('hold','draft','cancelled') ${dateFilter} GROUP BY d.partyId,d.partyName ORDER BY total DESC LIMIT ?`).all(...params);
     res.json({success:true,data:rows});
-  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 
 // Profit & Loss
@@ -643,7 +643,7 @@ router.get('/profit-loss', (req: Request, res: Response) => {
       closingStock, indirectExpenses:Number(indirectExpenseLedgers||0), indirectIncomes:0, netProfit:Math.max(0,netProfit), netLoss:Math.max(0,-netProfit),
       profitBeforeTax:netProfit, expenses:Number(expenses||0), otherIncome:directIncome
     }});
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Profit & Loss drill-down: every visible P&L component resolves to its source rows.
@@ -673,7 +673,7 @@ router.get('/profit-loss/detail', (req: Request, res: Response) => {
     else if(c==='net_profit' || c==='net_loss') rows=db.prepare(`SELECT e.id,e.date documentDate,e.description,e.partyName,e.amount FROM expenses e WHERE e.firmId=? AND COALESCE(e.isDeleted,0)=0 AND e.date BETWEEN ? AND ? ORDER BY e.date,e.createdAt`).all(f,start,end) as any[];
     else return res.status(400).json({error:'Unknown P&L component'});
     res.json({success:true,component:c,data:rows});
-  } catch(err:any){ res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch(err:any){ res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Stock Summary
@@ -696,7 +696,7 @@ router.get('/stock-summary', (req: Request, res: Response) => {
     }
     q += ' ORDER BY i.name';
     res.json({ success: true, data: db.prepare(q).all(p) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Sales Report
@@ -710,7 +710,7 @@ router.get('/sales', (req: Request, res: Response) => {
     if (partyId) { q += ' AND d.partyId = ?'; p.push(partyId); }
     q += ' ORDER BY d.documentDate DESC';
     res.json({ success: true, data: db.prepare(q).all(p) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Purchase Report
@@ -724,7 +724,7 @@ router.get('/purchases', (req: Request, res: Response) => {
     if (partyId) { q += ' AND partyId = ?'; p.push(partyId); }
     q += ' ORDER BY documentDate DESC';
     res.json({ success: true, data: db.prepare(q).all(p) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // GST Report (Tax Summary)
@@ -737,10 +737,10 @@ router.get('/gst', (req: Request, res: Response) => {
     if (endDate) { q += ' AND documentDate <= ?'; p.push(endDate); }
     q += ' GROUP BY documentType';
     res.json({ success: true, data: db.prepare(q).all(p) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
-router.get('/gst-tax-register',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;const rows=db.prepare(`SELECT d.documentDate,d.documentNumber,d.documentType,d.partyName,p.gstin partyGstin,d.taxAmount,d.total FROM documents d LEFT JOIN parties p ON p.id=d.partyId WHERE d.firmId=? AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ORDER BY d.documentDate,d.documentNumber`).all(firmId,startDate,endDate);res.json({success:true,data:rows})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+router.get('/gst-tax-register',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;const rows=db.prepare(`SELECT d.documentDate,d.documentNumber,d.documentType,d.partyName,p.gstin partyGstin,d.taxAmount,d.total FROM documents d LEFT JOIN parties p ON p.id=d.partyId WHERE d.firmId=? AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ORDER BY d.documentDate,d.documentNumber`).all(firmId,startDate,endDate);res.json({success:true,data:rows})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
 
 // GSTR-1 — outward supplies return (B2B, B2C Large, B2C Small, Credit Notes, HSN summary)
 router.get('/gstr1', (req: Request, res: Response) => {
@@ -748,16 +748,16 @@ router.get('/gstr1', (req: Request, res: Response) => {
     const { firmId, startDate, endDate } = req.query;
     if (!firmId || !startDate || !endDate) return res.status(400).json({ error: 'firmId, startDate and endDate required' });
     res.json({ success: true, data: computeGstr1(String(firmId), String(startDate), String(endDate)) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // GSTR-2 — inward supplies
-router.get('/gstr2',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstr2(String(firmId),String(startDate),String(endDate))})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
-router.get('/gstr2b-reconciliation',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstReconciliation(String(firmId),String(startDate),String(endDate),'2B')})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
-router.get('/gstr2a-reconciliation',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstReconciliation(String(firmId),String(startDate),String(endDate),'2A')})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
-router.get('/gstr9',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstr9(String(firmId),String(startDate),String(endDate))})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
-router.get('/gstr4',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstr4(String(firmId),String(startDate),String(endDate))})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
-router.get('/cmp08',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeCompositionReturns(String(firmId),String(startDate),String(endDate))})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+router.get('/gstr2',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstr2(String(firmId),String(startDate),String(endDate))})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
+router.get('/gstr2b-reconciliation',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstReconciliation(String(firmId),String(startDate),String(endDate),'2B')})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
+router.get('/gstr2a-reconciliation',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstReconciliation(String(firmId),String(startDate),String(endDate),'2A')})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
+router.get('/gstr9',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstr9(String(firmId),String(startDate),String(endDate))})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
+router.get('/gstr4',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeGstr4(String(firmId),String(startDate),String(endDate))})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
+router.get('/cmp08',(req:Request,res:Response)=>{try{const {firmId,startDate,endDate}=req.query;if(!firmId||!startDate||!endDate)return res.status(400).json({error:'firmId, startDate and endDate required'});res.json({success:true,data:computeCompositionReturns(String(firmId),String(startDate),String(endDate))})}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
 
 // GSTR-3B — summary return (net outward tax vs input tax credit)
 router.get('/gstr3b', (req: Request, res: Response) => {
@@ -765,7 +765,7 @@ router.get('/gstr3b', (req: Request, res: Response) => {
     const { firmId, startDate, endDate } = req.query;
     if (!firmId || !startDate || !endDate) return res.status(400).json({ error: 'firmId, startDate and endDate required' });
     res.json({ success: true, data: computeGstr3b(String(firmId), String(startDate), String(endDate)) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 
@@ -1095,7 +1095,7 @@ router.get('/catalog', (req:Request,res:Response)=>{try{
       : db.prepare(`SELECT id,name,categoryId FROM items WHERE firmId=? AND isActive=1 ORDER BY name LIMIT ?`).all(firmId,limit);
   }
   res.json({success:true,data});
-}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
 
 // Import GST portal GSTR-2B Excel/CSV rows. Existing rows for the selected tax period
 // are replaced atomically only after the uploaded sheet has been validated.
@@ -1242,16 +1242,16 @@ router.delete('/itc-adjustments/:id', (req:Request,res:Response)=>{try{const res
 router.post('/itc-rule-calculation', (req:Request,res:Response)=>{try{const b=req.body||{};const rule=String(b.rule||'');const heads=(v:any)=>({igst:Number(v?.igst||0),cgst:Number(v?.cgst||0),sgst:Number(v?.sgst||0),cess:Number(v?.cess||0)});const common=heads(b.commonCredit||b.commonCapitalGoodsItc);const exemptTurnover=Number(b.exemptTurnover);const totalTurnover=Number(b.totalTurnover);if(!['42','43'].includes(rule)||!Number.isFinite(exemptTurnover)||!Number.isFinite(totalTurnover)||exemptTurnover<0||totalTurnover<=0||exemptTurnover>totalTurnover||Object.values(common).some(v=>!Number.isFinite(v)||v<0))return res.status(400).json({error:'Provide Rule 42 or 43, non-negative tax-head common ITC and valid exempt/total turnover (total must be positive and exempt cannot exceed total).'});const result=rule==='42'?calculateGstRule42({commonCreditAfterExclusiveAttribution:common,exemptTurnover,totalTurnover,nonBusinessUsePercent:Number(b.nonBusinessUsePercent||0)}):calculateGstRule43({commonCapitalGoodsItc:common,exemptTurnover,totalTurnover,usefulLifeMonths:Number(b.usefulLifeMonths||60)});res.json({success:true,rule:`Rule ${rule}`,result,disclaimer:'Working calculation only. Confirm exclusive attribution, blocked-credit exclusions, turnover definitions, reversals/reclaims and current statutory instructions before posting or filing.'});}catch(err:any){res.status(400).json({error:'Unable to calculate ITC reversal inputs'});}});
 
 // Validate a return payload against the exact JSON Schema downloaded from the GSTN API portal.
-// The official schema/version is supplied by the operator; B-MAX does not guess or pin an outdated schema.
+// The official schema/version is supplied by the operator; BizzPro does not guess or pin an outdated schema.
 router.post('/gst-portal-schema/validate', (req:Request,res:Response)=>{try{const {schema,payload,returnType,schemaVersion}=req.body||{};if(!schema||payload===undefined)return res.status(400).json({error:'schema and payload are required'});const result=validateGstPortalJson(schema,payload);res.json({success:true,returnType:returnType||'unspecified',schemaVersion:schemaVersion||'operator-supplied',...result,disclaimer:'Validation covers the supported structural JSON Schema keywords only. Use the current GSTN-published schema and portal validation before filing.'});}catch(err:any){res.status(400).json({error:'Invalid schema or payload',details:String(err?.message||err)});}});
 
-// Effective-dated Composition rate configuration. B-MAX deliberately does not
+// Effective-dated Composition rate configuration. BizzPro deliberately does not
 // assume a universal 1% rate; the user must record the applicable notified rate.
 router.get('/composition-rates', (req:Request,res:Response)=>{try{const firmId=String(req.query.firmId||'');if(!firmId)return res.status(400).json({error:'firmId required'});const rows=db.prepare('SELECT * FROM gst_composition_rates WHERE firmId=? ORDER BY effectiveFrom DESC').all(firmId);res.json({success:true,data:rows});}catch(err:any){res.status(500).json({error:'Unable to load composition rates'});}});
 router.post('/composition-rates', (req:Request,res:Response)=>{try{const b=req.body||{};const firmId=String(b.firmId||'');const taxpayerCategory=String(b.taxpayerCategory||'').trim();const supplyType=String(b.supplyType||'outward').trim();const rate=Number(b.rate);const effectiveFrom=String(b.effectiveFrom||'');const effectiveTo=b.effectiveTo?String(b.effectiveTo):null;const sourceReference=String(b.sourceReference||'').trim();if(!firmId||!taxpayerCategory||!effectiveFrom||!Number.isFinite(rate)||rate<0||rate>100||supplyType!=='outward')return res.status(400).json({error:'firmId, taxpayerCategory, valid rate (0-100), effectiveFrom and outward supplyType are required'});if(effectiveTo&&effectiveTo<effectiveFrom)return res.status(400).json({error:'effectiveTo cannot be before effectiveFrom'});const id=uuidv4();db.prepare('INSERT INTO gst_composition_rates (id,firmId,taxpayerCategory,supplyType,rate,effectiveFrom,effectiveTo,sourceReference,createdAt) VALUES (?,?,?,?,?,?,?,?,?)').run(id,firmId,taxpayerCategory,supplyType,rate,effectiveFrom,effectiveTo,sourceReference||null,new Date().toISOString());res.status(201).json({success:true,data:db.prepare('SELECT * FROM gst_composition_rates WHERE id=?').get(id)});}catch(err:any){res.status(500).json({error:'Unable to save composition rate'});}});
 router.delete('/composition-rates/:id', (req:Request,res:Response)=>{try{const result=db.prepare('DELETE FROM gst_composition_rates WHERE id=?').run(req.params.id);if(!result.changes)return res.status(404).json({error:'Composition rate not found'});res.json({success:true});}catch(err:any){res.status(500).json({error:'Unable to delete composition rate'});}});
 
-router.get('/all/:reportId', (req:Request,res:Response)=>{try{const {firmId,...q}=req.query as any;if(!firmId)return res.status(400).json({error:'firmId required'});const reportId=String(req.params.reportId);if(!REPORT_LABELS[reportId] && !['gstr1','gstr2','gstr2a_recon','gstr2b_recon','gstr3b','gstr9','gstr4','cmp08','gst_register','gst_internal'].includes(reportId))return res.status(404).json({error:'Unknown report'});let data:any;if(reportId==='gstr1')data=computeGstr1(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr2')data=computeGstr2(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr2a_recon')data=computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2A');else if(reportId==='gstr2b_recon')data=computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2B');else if(reportId==='gstr3b')data=computeGstr3b(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr9')data=computeGstr9(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr4')data=computeGstr4(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='cmp08')data=computeCompositionReturns(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gst_register')data=db.prepare(`SELECT d.documentDate,d.documentNumber,d.documentType,d.partyName,p.gstin partyGstin,d.subtotal,d.taxAmount,d.total,d.status FROM documents d LEFT JOIN parties p ON p.id=d.partyId WHERE d.firmId=? AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ${q.partyId?'AND d.partyId=?':''} ORDER BY d.documentDate,d.documentNumber`).all(firmId,q.startDate,q.endDate,...(q.partyId?[q.partyId]:[]));else if(reportId==='gst_internal')data=db.prepare(`SELECT documentType,COUNT(*) count,COALESCE(SUM(subtotal),0) taxableValue,COALESCE(SUM(taxAmount),0) totalTax,COALESCE(SUM(total),0) totalValue FROM documents WHERE firmId=? AND isDeleted=0 AND status NOT IN ('hold','draft','cancelled') AND documentDate BETWEEN ? AND ? GROUP BY documentType`).all(firmId,q.startDate,q.endDate);else data=genericReport(String(firmId),reportId,q);res.json({success:true,reportId,title:REPORT_LABELS[reportId]||reportId,data:Array.isArray(data)?data:[data]});}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+router.get('/all/:reportId', (req:Request,res:Response)=>{try{const {firmId,...q}=req.query as any;if(!firmId)return res.status(400).json({error:'firmId required'});const reportId=String(req.params.reportId);if(!REPORT_LABELS[reportId] && !['gstr1','gstr2','gstr2a_recon','gstr2b_recon','gstr3b','gstr9','gstr4','cmp08','gst_register','gst_internal'].includes(reportId))return res.status(404).json({error:'Unknown report'});let data:any;if(reportId==='gstr1')data=computeGstr1(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr2')data=computeGstr2(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr2a_recon')data=computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2A');else if(reportId==='gstr2b_recon')data=computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2B');else if(reportId==='gstr3b')data=computeGstr3b(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr9')data=computeGstr9(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gstr4')data=computeGstr4(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='cmp08')data=computeCompositionReturns(String(firmId),String(q.startDate),String(q.endDate));else if(reportId==='gst_register')data=db.prepare(`SELECT d.documentDate,d.documentNumber,d.documentType,d.partyName,p.gstin partyGstin,d.subtotal,d.taxAmount,d.total,d.status FROM documents d LEFT JOIN parties p ON p.id=d.partyId WHERE d.firmId=? AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ${q.partyId?'AND d.partyId=?':''} ORDER BY d.documentDate,d.documentNumber`).all(firmId,q.startDate,q.endDate,...(q.partyId?[q.partyId]:[]));else if(reportId==='gst_internal')data=db.prepare(`SELECT documentType,COUNT(*) count,COALESCE(SUM(subtotal),0) taxableValue,COALESCE(SUM(taxAmount),0) totalTax,COALESCE(SUM(total),0) totalValue FROM documents WHERE firmId=? AND isDeleted=0 AND status NOT IN ('hold','draft','cancelled') AND documentDate BETWEEN ? AND ? GROUP BY documentType`).all(firmId,q.startDate,q.endDate);else data=genericReport(String(firmId),reportId,q);res.json({success:true,reportId,title:REPORT_LABELS[reportId]||reportId,data:Array.isArray(data)?data:[data]});}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
 
 router.get('/dashboard-item-movement/export', (req: Request, res: Response) => {
   try {
@@ -1268,7 +1268,7 @@ router.get('/dashboard-item-movement/export', (req: Request, res: Response) => {
     }));
     const base=`BMAX_${label.replace(/\s+/g,'_')}_Items`;
     if(String(format).toLowerCase()==='pdf'){
-      const doc:any=new jsPDF({orientation:'landscape'}); doc.setFontSize(15); doc.text(`B-MAX — ${label} Items`,14,14);
+      const doc:any=new jsPDF({orientation:'landscape'}); doc.setFontSize(15); doc.text(`BizzPro — ${label} Items`,14,14);
       doc.setFontSize(8); doc.text(`${rows.length} items · Live 7-day movement rule`,14,20);
       const cols=Object.keys(rows[0]||{'Item Name':''});
       const body=rows.map((r:any)=>cols.map(c=>String(r[c]??'')));
@@ -1281,10 +1281,10 @@ router.get('/dashboard-item-movement/export', (req: Request, res: Response) => {
     const out=XLSX.write(wb,{type:'buffer',bookType:'xlsx'});
     res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition',`attachment; filename="${base}.xlsx"`); return res.send(out);
-  } catch(err:any){ return res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch(err:any){ return res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
-router.get('/all/:reportId/export', (req:Request,res:Response)=>{try{const {firmId,...q}=req.query as any;if(!firmId)return res.status(400).json({error:'firmId required'});const reportId=String(req.params.reportId);let data:any;if(['gstr1','gstr2','gstr2a_recon','gstr2b_recon','gstr3b','gstr9','gstr4','cmp08'].includes(reportId)){const map:any={gstr1:()=>computeGstr1(String(firmId),String(q.startDate),String(q.endDate)),gstr2:()=>computeGstr2(String(firmId),String(q.startDate),String(q.endDate)),gstr2a_recon:()=>computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2A'),gstr2b_recon:()=>computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2B'),gstr3b:()=>computeGstr3b(String(firmId),String(q.startDate),String(q.endDate)),gstr9:()=>computeGstr9(String(firmId),String(q.startDate),String(q.endDate)),gstr4:()=>computeGstr4(String(firmId),String(q.startDate),String(q.endDate)),cmp08:()=>computeCompositionReturns(String(firmId),String(q.startDate),String(q.endDate))}; data=map[reportId]();} else if(reportId==='gst_register') data=db.prepare(`SELECT d.documentDate,d.documentNumber,d.documentType,d.partyName,p.gstin partyGstin,d.subtotal,d.taxAmount,d.total,d.status FROM documents d LEFT JOIN parties p ON p.id=d.partyId WHERE d.firmId=? AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ${q.partyId?'AND d.partyId=?':''} ORDER BY d.documentDate,d.documentNumber`).all(firmId,q.startDate,q.endDate,...(q.partyId?[q.partyId]:[])); else if(reportId==='gst_internal') data=db.prepare(`SELECT documentType,COUNT(*) count,COALESCE(SUM(subtotal),0) taxableValue,COALESCE(SUM(taxAmount),0) totalTax,COALESCE(SUM(total),0) totalValue FROM documents WHERE firmId=? AND isDeleted=0 AND status NOT IN ('hold','draft','cancelled') AND documentDate BETWEEN ? AND ? GROUP BY documentType`).all(firmId,q.startDate,q.endDate); else data=genericReport(String(firmId),reportId,q); if(!Array.isArray(data))data=[data]; const title=REPORT_LABELS[reportId]||reportId; const format=String(q.format||'xlsx'); const base=`${reportId}_${q.startDate||'start'}_to_${q.endDate||'end'}`; if(format==='pdf'){const doc:any=new jsPDF({orientation:'landscape'});doc.setFontSize(16);doc.text(title,14,14);doc.setFontSize(9);doc.text(`${q.startDate||''} to ${q.endDate||''}`,14,20);const rows=data.slice(0,500);const cols=Object.keys(rows[0]||{Note:'No records'}).slice(0,12);const body=rows.map((r:any)=>cols.map(c=>String(r[c]??'')));(doc as any).autoTable({head:[cols.map(c=>c.replace(/([A-Z])/g,' $1'))],body,startY:25,styles:{fontSize:7,cellPadding:2},headStyles:{fontSize:7}});const buf=Buffer.from(doc.output('arraybuffer'));res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="${base}.pdf"`);return res.send(buf);} const wb=XLSX.utils.book_new();const rows=data.length?data:[{Note:'No records found for selected filters.'}];XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows),'Report');const out=XLSX.write(wb,{type:'buffer',bookType:'xlsx'});res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.setHeader('Content-Disposition',`attachment; filename="${base}.xlsx"`);return res.send(out);}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+router.get('/all/:reportId/export', (req:Request,res:Response)=>{try{const {firmId,...q}=req.query as any;if(!firmId)return res.status(400).json({error:'firmId required'});const reportId=String(req.params.reportId);let data:any;if(['gstr1','gstr2','gstr2a_recon','gstr2b_recon','gstr3b','gstr9','gstr4','cmp08'].includes(reportId)){const map:any={gstr1:()=>computeGstr1(String(firmId),String(q.startDate),String(q.endDate)),gstr2:()=>computeGstr2(String(firmId),String(q.startDate),String(q.endDate)),gstr2a_recon:()=>computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2A'),gstr2b_recon:()=>computeGstReconciliation(String(firmId),String(q.startDate),String(q.endDate),'2B'),gstr3b:()=>computeGstr3b(String(firmId),String(q.startDate),String(q.endDate)),gstr9:()=>computeGstr9(String(firmId),String(q.startDate),String(q.endDate)),gstr4:()=>computeGstr4(String(firmId),String(q.startDate),String(q.endDate)),cmp08:()=>computeCompositionReturns(String(firmId),String(q.startDate),String(q.endDate))}; data=map[reportId]();} else if(reportId==='gst_register') data=db.prepare(`SELECT d.documentDate,d.documentNumber,d.documentType,d.partyName,p.gstin partyGstin,d.subtotal,d.taxAmount,d.total,d.status FROM documents d LEFT JOIN parties p ON p.id=d.partyId WHERE d.firmId=? AND d.isDeleted=0 AND d.status NOT IN ('cancelled','draft') AND d.documentDate BETWEEN ? AND ? ${q.partyId?'AND d.partyId=?':''} ORDER BY d.documentDate,d.documentNumber`).all(firmId,q.startDate,q.endDate,...(q.partyId?[q.partyId]:[])); else if(reportId==='gst_internal') data=db.prepare(`SELECT documentType,COUNT(*) count,COALESCE(SUM(subtotal),0) taxableValue,COALESCE(SUM(taxAmount),0) totalTax,COALESCE(SUM(total),0) totalValue FROM documents WHERE firmId=? AND isDeleted=0 AND status NOT IN ('hold','draft','cancelled') AND documentDate BETWEEN ? AND ? GROUP BY documentType`).all(firmId,q.startDate,q.endDate); else data=genericReport(String(firmId),reportId,q); if(!Array.isArray(data))data=[data]; const title=REPORT_LABELS[reportId]||reportId; const format=String(q.format||'xlsx'); const base=`${reportId}_${q.startDate||'start'}_to_${q.endDate||'end'}`; if(format==='pdf'){const doc:any=new jsPDF({orientation:'landscape'});doc.setFontSize(16);doc.text(title,14,14);doc.setFontSize(9);doc.text(`${q.startDate||''} to ${q.endDate||''}`,14,20);const rows=data.slice(0,500);const cols=Object.keys(rows[0]||{Note:'No records'}).slice(0,12);const body=rows.map((r:any)=>cols.map(c=>String(r[c]??'')));(doc as any).autoTable({head:[cols.map(c=>c.replace(/([A-Z])/g,' $1'))],body,startY:25,styles:{fontSize:7,cellPadding:2},headStyles:{fontSize:7}});const buf=Buffer.from(doc.output('arraybuffer'));res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="${base}.pdf"`);return res.send(buf);} const wb=XLSX.utils.book_new();const rows=data.length?data:[{Note:'No records found for selected filters.'}];XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows),'Report');const out=XLSX.write(wb,{type:'buffer',bookType:'xlsx'});res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.setHeader('Content-Disposition',`attachment; filename="${base}.xlsx"`);return res.send(out);}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
 
 // Sheet helper: XLSX chokes on a truly empty json_to_sheet() in some versions,
 // so an empty section still gets a one-row placeholder instead of no sheet at all.
@@ -1364,7 +1364,7 @@ router.get('/gstr1/export', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filenameBase}.xlsx"`);
     res.send(buf);
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Dedicated GSTR-2A / 2B reconciliation export. Keep books and portal values in
@@ -1476,7 +1476,7 @@ router.get('/gstr3b/export', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filenameBase}.xlsx"`);
     res.send(buf);
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Party Outstanding Report — one canonical ledger engine for Receivables and Payables.
@@ -1568,7 +1568,7 @@ router.get('/party-outstanding', (req: Request, res: Response) => {
     return res.json({success:true,data:{rows,totals}});
   } catch(err:any){
     console.error('[OutstandingReport] failed:',err);
-    return res.status(500).json({error:'An unexpected error occurred. Please try again or contact B-MAX support.'});
+    return res.status(500).json({error:'An unexpected error occurred. Please try again or contact BizzPro support.'});
   }
 });
 
@@ -1581,7 +1581,7 @@ router.get('/day-book', (req: Request, res: Response) => {
     const end=String(endDate||date||start);
     const data=genericReport(String(firmId),'day_book',{startDate:start,endDate:end});
     res.json({ success: true, data });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 export default router;

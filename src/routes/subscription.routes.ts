@@ -31,7 +31,7 @@ async function phpAccountRequest(action: 'register'|'login'|'company'|'diagnosti
   const endpoint = String(process.env.BMAX_PHP_ACCOUNT_API_URL || '').trim();
   const token = String(process.env.BMAX_PHP_ACCOUNT_API_TOKEN || '').trim();
   if (!endpoint || !token) {
-    const err: any = new Error('B-MAX central account service is not configured on Render. Check that both BMAX_PHP_ACCOUNT_API_URL and BMAX_PHP_ACCOUNT_API_TOKEN are present; do not change customer passwords or account records.');
+    const err: any = new Error('BizzPro central account service is not configured on Render. Check that both BMAX_PHP_ACCOUNT_API_URL and BMAX_PHP_ACCOUNT_API_TOKEN are present; do not change customer passwords or account records.');
     err.status = 503; err.code = 'HOSTINGER_ACCOUNT_API_NOT_CONFIGURED'; err.requestId = uuidv4(); throw err;
   }
   if (!/^https:\/\//i.test(endpoint)) {
@@ -56,12 +56,12 @@ async function phpAccountRequest(action: 'register'|'login'|'company'|'diagnosti
     const causeCode = String(cause?.cause?.code || cause?.code || '');
     const timedOut = cause?.name === 'TimeoutError' || cause?.name === 'AbortError' || /TIMEOUT/i.test(causeCode);
     const err: any = new Error(timedOut
-      ? 'Render reached the B-MAX service, but the Hostinger account API did not respond within 25 seconds. Check Hostinger uptime, PHP/MySQL health and the configured account API URL.'
+      ? 'Render reached the BizzPro service, but the Hostinger account API did not respond within 25 seconds. Check Hostinger uptime, PHP/MySQL health and the configured account API URL.'
       : 'Render could not connect to the Hostinger account API. Check BMAX_PHP_ACCOUNT_API_URL on Render, the Hostinger server/DNS and HTTPS certificate. Your customer account and password have not been changed.');
     err.status = 503;
     err.code = timedOut ? 'HOSTINGER_ACCOUNT_API_TIMEOUT' : 'HOSTINGER_ACCOUNT_API_UNREACHABLE';
     err.requestId = uuidv4();
-    console.error('[B-MAX account upstream transport]', {
+    console.error('[BizzPro account upstream transport]', {
       action, code: err.code, host: upstreamHost, requestId: err.requestId,
       causeName: String(cause?.name || 'Error'), causeCode: causeCode || null,
     });
@@ -74,7 +74,7 @@ async function phpAccountRequest(action: 'register'|'login'|'company'|'diagnosti
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     const err: any = new Error(`Hostinger account API responded with HTTP ${response.status}, but did not return valid JSON. Verify that BMAX_PHP_ACCOUNT_API_URL points directly to the deployed bmax-account-api.php endpoint and that no hosting/WAF page is replacing the response.`);
     err.status = 502; err.code = 'HOSTINGER_ACCOUNT_API_INVALID_RESPONSE'; err.requestId = uuidv4();
-    console.error('[B-MAX account upstream response]', { action, httpStatus: response.status, code: err.code, host: upstreamHost, requestId: err.requestId });
+    console.error('[BizzPro account upstream response]', { action, httpStatus: response.status, code: err.code, host: upstreamHost, requestId: err.requestId });
     throw err;
   }
   if (!response.ok || data?.success !== true) {
@@ -93,7 +93,7 @@ async function phpAccountRequest(action: 'register'|'login'|'company'|'diagnosti
     err.status = response.status >= 400 && response.status < 600 ? response.status : 502;
     err.code = code;
     if (typeof data?.requestId === 'string') err.requestId = data.requestId;
-    console.error('[B-MAX central account API]', { action, httpStatus: response.status, code: err.code, requestId: err.requestId || null, error: String(err.message).slice(0, 160) });
+    console.error('[BizzPro central account API]', { action, httpStatus: response.status, code: err.code, requestId: err.requestId || null, error: String(err.message).slice(0, 160) });
     throw err;
   }
   return action === 'diagnostics' ? data : (data.data || {});
@@ -197,7 +197,7 @@ router.post('/login', async (req: Request, res: Response) => {
     }
     res.json({ success:true, data:{ ...account, localUser:user, subscription:account?.subscription || getLocalSubscriptionState() } });
   } catch (err: any) {
-    console.error('[B-MAX account login]', {
+    console.error('[BizzPro account login]', {
       stage,
       httpStatus: Number(err?.status || 503),
       code: typeof err?.code === 'string' ? err.code : null,
@@ -241,7 +241,7 @@ router.post('/bootstrap', async (req: Request, res: Response) => {
     const state = getLocalSubscriptionState();
     res.status(503).json({
       success: false,
-      error: err?.message || 'Unable to verify B-MAX subscription.',
+      error: err?.message || 'Unable to verify BizzPro subscription.',
       code: err?.code || 'SUBSCRIPTION_ERROR',
       data: state,
     });
@@ -270,7 +270,7 @@ router.get('/status', async (req: Request, res: Response) => {
     const access = getSubscriptionAccess();
     return res.status(503).json({
       success: false,
-      error: err?.message || 'Unable to refresh the central B-MAX license.',
+      error: err?.message || 'Unable to refresh the central BizzPro license.',
       data: access.state,
       allowed: access.allowed,
       readOnly: access.readOnly,
@@ -303,7 +303,7 @@ router.get('/usage', (_req: Request, res: Response) => {
       status: access.state?.status || null,
     }});
   } catch (err: any) {
-    res.status(500).json({ success: false, error: 'An unexpected error occurred. Please try again or contact B-MAX support.' });
+    res.status(500).json({ success: false, error: 'An unexpected error occurred. Please try again or contact BizzPro support.' });
   }
 });
 
@@ -315,7 +315,7 @@ router.post('/start-trial-after-company', async (req: Request, res: Response) =>
   } catch (err: any) {
     res.status(err?.status && Number(err.status) >= 400 ? Number(err.status) : 503).json({
       success: false,
-      error: err?.message || 'Unable to start the B-MAX trial.',
+      error: err?.message || 'Unable to start the BizzPro trial.',
       data: getLocalSubscriptionState(),
     });
   }

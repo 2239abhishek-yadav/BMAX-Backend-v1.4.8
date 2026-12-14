@@ -77,7 +77,7 @@ function sessionDetails(req: Request, requireFirm = true) {
   const firmId = String(req.headers['x-bmax-firm-id'] || '').trim();
   const firmName = String(req.headers['x-bmax-firm-name'] || '').trim().slice(0,200);
   if (!/^[a-f0-9]{64}$/.test(token) || !/^\S+@\S+\.\S+$/.test(email) || (requireFirm && !/^[a-zA-Z0-9._:-]{1,100}$/.test(firmId))) {
-    const e: any = new Error('Please sign in to your B-MAX account again before using cloud backup.');
+    const e: any = new Error('Please sign in to your BizzPro account again before using cloud backup.');
     e.status = 401; throw e;
   }
   return { accountSessionToken: token, email, firmId, firmName };
@@ -88,7 +88,7 @@ function sessionDetails(req: Request, requireFirm = true) {
 // returned PHP errors to the desktop without any Render log entry.
 function reportHostingerFailure(action: string, err: any, res: Response) {
   const status = Number(err?.status || 502);
-  console.error('[B-MAX Hostinger account API]', {
+  console.error('[BizzPro Hostinger account API]', {
     action,
     httpStatus: status,
     requestId: typeof err?.requestId === 'string' ? err.requestId : null,
@@ -125,7 +125,7 @@ router.post('/upload', async (req: Request, res: Response) => {
     const contentLength = Number(req.headers['content-length'] || 0);
     if (contentLength > 0 && contentLength < 100) return res.status(400).json({ success:false, error:'A valid SQLite backup file is required.' });
     const backupType = String(req.headers['x-bmax-cloud-sync'] || '') === '1' ? 'autosync' : 'manual';
-    const deviceName = String(req.headers['x-bmax-device-name'] || 'B-MAX desktop').slice(0,120);
+    const deviceName = String(req.headers['x-bmax-device-name'] || 'BizzPro desktop').slice(0,120);
     const data = await callHostingerBackupStream(req, session, backupType, deviceName, requestId);
     return res.status(201).json({ success:true, data });
   } catch (err:any) { return reportHostingerFailure('backup_upload', err, res); }

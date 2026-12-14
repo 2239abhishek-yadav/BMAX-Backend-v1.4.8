@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import Database from 'better-sqlite3';
 import { BACKUP_IMPLICIT_RELATIONS } from './backup-relations';
-import { createBackupIntegrityManifest, verifyBackupIntegrityManifest } from './backup-integrity';
+import { createBackupIntegrityManifest } from './backup-integrity';
 
 function safeFileNameStamp(){ return new Date().toISOString().replace(/[:.]/g,'-'); }
 
@@ -16,7 +16,7 @@ export function snapshotOpenDatabase(db:any, destinationRoot?:string){
   return {created:true,path:out,size:fs.statSync(out).size};
 }
 
-/** Create an isolated backup containing exactly one existing B-MAX firm.
+/** Create an isolated backup containing exactly one existing BizzPro firm.
  * The live database is never modified: filtering happens only in a VACUUM copy.
  * Global account/license tables are preserved; sync queues/history are cleared.
  */
@@ -110,14 +110,19 @@ export function snapshotFirmDatabase(db:any, firmIdRaw:string, destinationRoot?:
     if(!integrity.length || String(integrity[0].integrity_check).toLowerCase()!=='ok') throw new Error('Company backup integrity check failed.');
     const fk=copy.pragma('foreign_key_check') as any[];
     if(fk.length){ const first=fk[0]; throw new Error(`Company backup relationship check failed in table ${String(first.table||'unknown')} (row ${String(first.rowid??'unknown')}, parent ${String(first.parent||'unknown')}). Backup was not uploaded.`); }
-    // Seal the final isolated snapshot only after every tenant-pruning pass and
-    // integrity check has completed. Restore can then detect missing or altered
-    // rows before importing any business data.
-    createBackupIntegrityManifest(copy);
-    const manifestCheck=verifyBackupIntegrityManifest(copy);
-    if(!manifestCheck.verified) throw new Error('Company backup SHA-256 manifest verification failed.');
+    // Compact the filtered snapshot BEFORE hashing it. The previous sequence
+    // hashed every row, re-read every row to verify those hashes, and then ran
+    // another full VACUUM. That repeated full-database work and added minutes
+    // on large company files. The manifest is now generated once from the final
+    // compacted snapshot; its persisted row count is checked without rescanning
+    // every business table. Restore still performs the full SHA-256 verification.
     copy.pragma('wal_checkpoint(TRUNCATE)');
     copy.exec('VACUUM');
+    const manifestSummary=createBackupIntegrityManifest(copy);
+    const manifestRows=Number(copy.prepare('SELECT COUNT(*) AS count FROM bmax_backup_integrity_v1').get()?.count||0);
+    if(!manifestSummary.tableCount || manifestRows!==manifestSummary.tableCount) {
+      throw new Error('Company backup SHA-256 manifest could not be sealed.');
+    }
     copy.close(); copy=null;
     return {created:true,verified:true,path:snapshot.path,size:fs.statSync(snapshot.path).size,firmId,firmName:String(firm.name)};
   } catch(error){

@@ -135,7 +135,7 @@ router.get('/', (req:Request,res:Response)=>{
       WHERE csi.counterSaleId=? AND csi.firmId=? ORDER BY csi.createdAt ASC`);
     const data=rows.map(r=>({...r,items:itemsStmt.all(r.id,firmId)}));
     res.json({success:true,data,total:data.length});
-  }catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}
+  }catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}
 });
 
 router.post('/', (req:Request,res:Response)=>{
@@ -216,7 +216,7 @@ router.get('/:id', (req:Request,res:Response)=>{
       LEFT JOIN inventory_batches b ON b.id=csi.batchId AND b.firmId=csi.firmId AND b.itemId=csi.itemId
       WHERE csi.counterSaleId=? AND csi.firmId=? ORDER BY csi.createdAt`).all(id,firmId);
     res.json({success:true,data:{...row,items}});
-  }catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  }catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 
 router.post('/:id/reserve', (req:Request,res:Response)=>{

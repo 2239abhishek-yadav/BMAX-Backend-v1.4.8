@@ -51,7 +51,7 @@ router.get('/barcode/resolve', (req: Request, res: Response) => {
     const selected = candidates[0];
     res.json({ success:true, data:{ ...selected, matches:candidates.map(x=>({...x.item, availableStock:x.availableStock, batchCount:x.batchCount})), ambiguous:false } });
   } catch (err:any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.' });
   }
 });
 
@@ -157,7 +157,7 @@ router.post('/validate-document', (req: Request, res: Response) => {
 
     return res.json({ success:true, data:{valid:true} });
   } catch (err:any) {
-    return res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.' });
+    return res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.' });
   }
 });
 

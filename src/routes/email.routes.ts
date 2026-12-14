@@ -31,7 +31,7 @@ function transporterFor(firmId:string){
   return {c,transporter:nodemailer.createTransport({host:String(c.host),port:Number(c.port),secure:String(c.secure)==='true',auth:{user:String(c.username),pass:String(c.password)}})};
 }
 
-router.get('/:firmId/config',(req:Request,res:Response)=>{try{const c=getConfig(String(req.params.firmId));const password=String(c.password||'');res.json({success:true,data:{...c,password:password?'••••••••':''}})}catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+router.get('/:firmId/config',(req:Request,res:Response)=>{try{const c=getConfig(String(req.params.firmId));const password=String(c.password||'');res.json({success:true,data:{...c,password:password?'••••••••':''}})}catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
 
 router.put('/:firmId/config',(req:Request,res:Response)=>{try{
   const firmId=String(req.params.firmId), b=req.body||{};
@@ -45,7 +45,7 @@ router.put('/:firmId/config',(req:Request,res:Response)=>{try{
   if(!cfg.username||!cfg.password) return res.status(400).json({error:'Email login and password/app-password are required.'});
   if(!cfg.host||!Number.isFinite(cfg.port)||cfg.port<1||cfg.port>65535) return res.status(400).json({error:'Valid SMTP host and port are required.'});
   saveConfig(firmId,cfg);res.json({success:true,data:{...cfg,password:'••••••••'}});
-}catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}});
+}catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}});
 
 router.post('/:firmId/test',(req:Request,res:Response)=>{(async()=>{try{const {transporter}=transporterFor(String(req.params.firmId));await transporter.verify();res.json({success:true,data:{ok:true}})}catch(e:any){res.status(502).json({error:e?.message||'SMTP connection failed'})}})()});
 
@@ -56,7 +56,7 @@ function makeDocumentPdf(firmId:string,documentId:string){
   const firm=db.prepare('SELECT * FROM firms WHERE id=?').get(firmId) as any;
   const doc:any=new jsPDF({unit:'pt',format:'a4'});
   const pageW=doc.internal.pageSize.getWidth(); let y=42;
-  doc.setFontSize(16);doc.setFont('helvetica','bold');doc.text(String(firm?.name||'B-MAX'),40,y);y+=18;
+  doc.setFontSize(16);doc.setFont('helvetica','bold');doc.text(String(firm?.name||'BizzPro'),40,y);y+=18;
   doc.setFontSize(10);doc.setFont('helvetica','normal');doc.text(String(firm?.address||''),40,y);y+=14;doc.text(`${firm?.city||''} ${firm?.state||''} ${firm?.pincode||''}  ${firm?.phone||''}  ${firm?.email||''}`,40,y);y+=26;
   doc.setFontSize(14);doc.setFont('helvetica','bold');doc.text(String(d.documentType||'Transaction').replace(/_/g,' ').toUpperCase(),40,y);doc.setFontSize(10);doc.setFont('helvetica','normal');doc.text(`No: ${d.documentNumber||''}`,pageW-180,y);y+=16;doc.text(`Date: ${d.documentDate||''}`,pageW-180,y);y+=22;
   doc.setFont('helvetica','bold');doc.text(`Customer / Party: ${d.partyName||'—'}`,40,y);y+=15;doc.setFont('helvetica','normal');doc.text(`Email: ${d.partyEmail||'—'}`,40,y);y+=22;
@@ -71,8 +71,8 @@ router.post('/:firmId/send', (req:Request,res:Response)=>{(async()=>{try{
   if(!to.length) return res.status(400).json({error:'At least one recipient email is required.'});
   if(to.some((x:string)=>!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x))) return res.status(400).json({error:'One or more recipient email addresses are invalid.'});
   const {c,transporter}=transporterFor(firmId);let attachments=Array.isArray(b.attachments)?b.attachments.map((a:any)=>({filename:String(a.filename||'attachment'),content:Buffer.from(String(a.contentBase64||''),'base64')})):[];
-  let subject=String(b.subject||'B-MAX Transaction');let html=String(b.html||'');let text=String(b.text||'');
-  if(b.documentId){const made=makeDocumentPdf(firmId,String(b.documentId));attachments.push({filename:`${made.d.documentNumber||'transaction'}.pdf`,content:made.pdf});if(!html)html=`<p>Dear ${made.d.partyName||'Customer'},</p><p>Please find your ${String(made.d.documentType||'transaction').replace(/_/g,' ')} attached.</p><p><b>Document:</b> ${made.d.documentNumber||''}<br/><b>Amount:</b> ₹${Number(made.d.total||0).toFixed(2)}<br/><b>Pending:</b> ₹${Math.max(0,Number(made.d.total||0)-Number(made.d.paidAmount||0)).toFixed(2)}</p><p>Regards,<br/>${c.fromName||'B-MAX'}</p>`;}
+  let subject=String(b.subject||'BizzPro Transaction');let html=String(b.html||'');let text=String(b.text||'');
+  if(b.documentId){const made=makeDocumentPdf(firmId,String(b.documentId));attachments.push({filename:`${made.d.documentNumber||'transaction'}.pdf`,content:made.pdf});if(!html)html=`<p>Dear ${made.d.partyName||'Customer'},</p><p>Please find your ${String(made.d.documentType||'transaction').replace(/_/g,' ')} attached.</p><p><b>Document:</b> ${made.d.documentNumber||''}<br/><b>Amount:</b> ₹${Number(made.d.total||0).toFixed(2)}<br/><b>Pending:</b> ₹${Math.max(0,Number(made.d.total||0)-Number(made.d.paidAmount||0)).toFixed(2)}</p><p>Regards,<br/>${c.fromName||'BizzPro'}</p>`;}
   const info=await transporter.sendMail({from:c.fromName?`"${c.fromName}" <${c.username}>`:c.username,to,subject,text:text||undefined,html:html||undefined,replyTo:c.replyTo||undefined,attachments});
   res.json({success:true,data:{messageId:info.messageId,accepted:info.accepted,rejected:info.rejected}});
 }catch(e:any){res.status(502).json({error:e?.message||'Email send failed'})}})()});
@@ -88,7 +88,7 @@ function makePayslipPdf(firmId:string, payrollItemId:string){
   const reporting=item.reportingToId?db.prepare("SELECT TRIM(COALESCE(firstName,'')||' '||COALESCE(lastName,'')) name FROM employees WHERE id=?").get(item.reportingToId) as any:null;
   const doc:any=new jsPDF({unit:'pt',format:'a4'}); const W=doc.internal.pageSize.getWidth(); let y=42;
   const money=(v:any)=>`₹${Number(v||0).toFixed(2)}`; const esc=(v:any)=>String(v??'—'); const dateOnly=(v:any)=>v?String(v).slice(0,10):'—';
-  doc.setFontSize(16);doc.setFont('helvetica','bold');doc.text(String(firm?.name||'B-MAX'),40,y);y+=16;doc.setFontSize(9);doc.setFont('helvetica','normal');doc.text(String(firm?.address||''),40,y);y+=13;doc.text(`${firm?.city||''} ${firm?.state||''} ${firm?.pincode||''}  ${firm?.phone||''}  ${firm?.email||''}`,40,y);y+=24;
+  doc.setFontSize(16);doc.setFont('helvetica','bold');doc.text(String(firm?.name||'BizzPro'),40,y);y+=16;doc.setFontSize(9);doc.setFont('helvetica','normal');doc.text(String(firm?.address||''),40,y);y+=13;doc.text(`${firm?.city||''} ${firm?.state||''} ${firm?.pincode||''}  ${firm?.phone||''}  ${firm?.email||''}`,40,y);y+=24;
   doc.setFontSize(15);doc.setFont('helvetica','bold');doc.text('EMPLOYEE PAYSLIP',40,y);doc.setFontSize(10);doc.setFont('helvetica','normal');doc.text(`Payslip For: ${item.month||''}/${item.year||''}`,W-150,y);y+=20;
   const info=[['Employee Name',`${item.firstName||''} ${item.lastName||''}`],['Employee ID',item.employeeCode],['Designation',item.designation],['Department',item.department],['Reporting To',reporting?.name||'—'],['Joining Date',dateOnly(item.joiningDate)],['Mobile / Email',`${item.phone||'—'} · ${item.email||'—'}`],['Work Location',item.workLocation]];
   (doc as any).autoTable({startY:y,head:[['Employee Information','Details']],body:info,theme:'grid',styles:{fontSize:8},headStyles:{fontSize:8}});y=(doc as any).lastAutoTable.finalY+14;
@@ -107,7 +107,7 @@ router.post('/:firmId/payroll-payslips',(req:Request,res:Response)=>{(async()=>{
   const requested=Array.isArray(req.body?.employeeIds)?req.body.employeeIds.map(String):[];
   const items=(db.prepare('SELECT id,employeeId FROM payroll_items WHERE payrollRunId=? AND status<>\'held\' ORDER BY employeeName').all(runId) as any[]).filter(x=>!requested.length||requested.includes(String(x.employeeId)));
   const {c,transporter}=transporterFor(firmId);const results:any[]=[];let sent=0,failed=0;
-  for(const row of items){try{const made=makePayslipPdf(firmId,row.id);const email=String(made.item.email||'').trim();const name=`${made.item.firstName||''} ${made.item.lastName||''}`.trim()||'Employee';if(!email)throw new Error('Employee email is missing.');if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw new Error('Employee email is invalid.');const info=await transporter.sendMail({from:c.fromName?`"${c.fromName}" <${c.username}>`:c.username,to:email,subject:`Payslip - ${made.item.month||''}/${made.item.year||''} - ${name}`,html:`<p>Dear ${name},</p><p>Please find your B-MAX payslip for <b>${made.item.month||''}/${made.item.year||''}</b> attached.</p><p>Net Salary: <b>₹${Number(made.item.netSalary||0).toFixed(2)}</b></p><p>Regards,<br/>${c.fromName||'B-MAX'}</p>`,replyTo:c.replyTo||undefined,attachments:[{filename:`Payslip-${made.item.employeeCode||made.item.employeeId}-${made.item.month||''}-${made.item.year||''}.pdf`,content:made.pdf}]});sent++;results.push({employeeId:made.item.employeeId,employeeName:name,email,status:'sent',messageId:info.messageId});}catch(e:any){failed++;results.push({employeeId:row.employeeId,employeeName:'',email:'',status:'failed',error:e?.message||'Email failed'});}}
+  for(const row of items){try{const made=makePayslipPdf(firmId,row.id);const email=String(made.item.email||'').trim();const name=`${made.item.firstName||''} ${made.item.lastName||''}`.trim()||'Employee';if(!email)throw new Error('Employee email is missing.');if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw new Error('Employee email is invalid.');const info=await transporter.sendMail({from:c.fromName?`"${c.fromName}" <${c.username}>`:c.username,to:email,subject:`Payslip - ${made.item.month||''}/${made.item.year||''} - ${name}`,html:`<p>Dear ${name},</p><p>Please find your BizzPro payslip for <b>${made.item.month||''}/${made.item.year||''}</b> attached.</p><p>Net Salary: <b>₹${Number(made.item.netSalary||0).toFixed(2)}</b></p><p>Regards,<br/>${c.fromName||'BizzPro'}</p>`,replyTo:c.replyTo||undefined,attachments:[{filename:`Payslip-${made.item.employeeCode||made.item.employeeId}-${made.item.month||''}-${made.item.year||''}.pdf`,content:made.pdf}]});sent++;results.push({employeeId:made.item.employeeId,employeeName:name,email,status:'sent',messageId:info.messageId});}catch(e:any){failed++;results.push({employeeId:row.employeeId,employeeName:'',email:'',status:'failed',error:e?.message||'Email failed'});}}
   res.json({success:true,data:{sent,failed,results}});
 }catch(e:any){res.status(502).json({error:e?.message||'Bulk payslip email failed'})}})()});
 

@@ -117,7 +117,7 @@ function getSafeItemImportError(err: any): string {
   if (/check constraint failed/.test(lower)) return 'One of the values is outside the allowed range. Check rates, quantities and discount percentages.';
   if (/foreign key constraint failed/.test(lower)) return 'A selected Unit, Category or Company is no longer available. Check the master details and try again.';
   if (/unit conversion/.test(lower)) return 'Check Unit 1, Unit 2 and the Unit Conversion value.';
-  return 'This item could not be imported. Check this row’s item details; if the issue continues, contact B-MAX support with the row number.';
+  return 'This item could not be imported. Check this row’s item details; if the issue continues, contact BizzPro support with the row number.';
 }
 
 function logImportFailure(stage: string, err: any) {
@@ -178,7 +178,7 @@ router.get('/items/export', (req: Request, res: Response) => {
     const data=rows.map(x=>[x.itemCode||'',x.barcode||'',x.name||'',x.unit1Short||'',x.unit2Short||'',x.conversionFactor||1,x.hsnCode||'',x.taxRate||'0',x.mrp||0,x.salePrice||0,x.saleDiscount||0,x.discount1||0,x.volumeDiscount||0,x.purchasePrice||0,Number(x.purchasePriceTaxInclusive)?'YES':'NO',Number(x.salePriceTaxInclusive)?'YES':'NO',x.type||'PRODUCT',x.categoryName||'',x.minStockLevel||0,x.openingStock||0,x.location||'',x.packing||'',x.batchNumber||'',x.mfgDate||'',x.expiryDate||'',x.description||'',x.companyName||'',x.gstTaxCategory||'TAXABLE']);
     const wb=XLSX.utils.book_new();const ws=XLSX.utils.aoa_to_sheet([headers,...data]);XLSX.utils.book_append_sheet(wb,ws,'Items');
     const buf=XLSX.write(wb,{type:'buffer',bookType:'xlsx'});res.setHeader('Content-Disposition','attachment; filename="bmax_items_export.xlsx"');res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.send(buf);
-  }catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  }catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 router.get('/parties/export', (req: Request, res: Response) => {
   try {
@@ -188,7 +188,7 @@ router.get('/parties/export', (req: Request, res: Response) => {
     const data=rows.map(x=>[x.name||'',x.type||'customer',x.phone||'',x.email||'',x.gstin||'',x.pan||'',x.address||'',x.city||'',x.state||'',x.pincode||'',x.creditLimit||0,x.openingBalance||0]);
     const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([headers,...data]),'Parties');
     const buf=XLSX.write(wb,{type:'buffer',bookType:'xlsx'});res.setHeader('Content-Disposition','attachment; filename="bmax_parties_export.xlsx"');res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.send(buf);
-  }catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  }catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 
 /* ─── ITEMS TEMPLATE ────────────────────────────────────────────────────── */
@@ -209,14 +209,14 @@ router.get('/items/template', (_req: Request, res: Response) => {
       'ITEM-001', '8901234567890', 'Basmati Rice 5kg', 'KG', 'BAG',
       '5', '1006', '5', '450', '430', '5', '2', '3',
       '380', 'NO', 'NO', 'PRODUCT', 'Grocery', '10', '100',
-      'Shelf A-1', '5 KG', 'B240901', '2026-09-01', '2027-09-01', 'Premium brand', 'B-MAX Demo Company', 'TAXABLE'
+      'Shelf A-1', '5 KG', 'B240901', '2026-09-01', '2027-09-01', 'Premium brand', 'BizzPro Demo Company', 'TAXABLE'
     ];
     const ws = XLSX.utils.aoa_to_sheet([headers, sample]);
     ws['!cols'] = headers.map((h) => ({ wch: Math.max(18, Math.min(38, h.length + 4)) }));
     XLSX.utils.book_append_sheet(wb, ws, 'Items');
 
     const instr = [
-      ['B-MAX — Items Import Template'],
+      ['BizzPro — Items Import Template'],
       [''],
       ['REQUIRED: Item Name only.'],
       ['Optional: Item Code, Barcode, Unit 1, Unit 2, HSN, GST, MRP, Selling Rate, discounts, purchase rate, packing, batch and dates.'],
@@ -238,7 +238,7 @@ router.get('/items/template', (_req: Request, res: Response) => {
     res.setHeader('Content-Disposition', 'attachment; filename="bmax_items_import_template.xlsx"');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.send(buf);
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 /* ─── PARTIES TEMPLATE ──────────────────────────────────────────────────── */
@@ -260,14 +260,14 @@ router.get('/parties/template', (_req: Request, res: Response) => {
     XLSX.utils.book_append_sheet(wb, ws, 'Parties');
 
     const instr = [
-      ['B-MAX — Parties Import Template'],
+      ['BizzPro — Parties Import Template'],
       [''],
       ['INSTRUCTIONS:'],
       ['1. Columns marked * are required.'],
       ['2. Type must be: customer, supplier, or both.'],
       ['3. Phone: 10-digit Indian mobile (optional).'],
       ['4. GSTIN: 15-character standard format (optional).'],
-      ['5. State must match B-MAX state list exactly.'],
+      ['5. State must match BizzPro state list exactly.'],
       ['6. Do NOT change column headers.'],
     ];
     const ws2 = XLSX.utils.aoa_to_sheet(instr);
@@ -278,7 +278,7 @@ router.get('/parties/template', (_req: Request, res: Response) => {
     res.setHeader('Content-Disposition', 'attachment; filename="bmax_parties_template.xlsx"');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.send(buf);
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 /* ─── ITEMS PREVIEW ─────────────────────────────────────────────────────── */
@@ -320,7 +320,7 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
     const seenImportBarcodes = new Map<string, string>();
 
     const headers = (rows[0] || []).map((v: any) => cellStr(v).toLowerCase());
-    // Backward compatibility: accept the previous B-MAX item template as well as the new one.
+    // Backward compatibility: accept the previous BizzPro item template as well as the new one.
     const isLegacyTemplate = headers[0] === 'name*' || headers[0] === 'name';
     const dataRows = rows.slice(1); // skip header
     const results: any[] = [];
@@ -404,7 +404,7 @@ router.post('/items/preview', upload.single('file'), (req: Request, res: Respons
     res.json({ success: true, data: { rows: results, summary: { total: results.length, ok, errors } } });
   } catch (err: any) {
     logImportFailure('items preview', err);
-    res.status(400).json({ error: 'Excel preview could not be generated. Check that the file is a valid .xlsx, .xls or .csv file with the B-MAX item template columns.', code: 'ITEM_IMPORT_PREVIEW_FAILED' });
+    res.status(400).json({ error: 'Excel preview could not be generated. Check that the file is a valid .xlsx, .xls or .csv file with the BizzPro item template columns.', code: 'ITEM_IMPORT_PREVIEW_FAILED' });
   }
 });
 
@@ -512,7 +512,7 @@ router.post('/items/commit', (req: Request, res: Response) => {
     res.json({ success: true, data: { inserted, updated, skipped, failed: failedRows.length, failedRows } });
   } catch (err: any) {
     logImportFailure('items commit', err);
-    res.status(500).json({ error: 'The item import could not be completed. No technical details were exposed. Please retry; if it continues, contact B-MAX support.', code: 'ITEM_IMPORT_FAILED' });
+    res.status(500).json({ error: 'The item import could not be completed. No technical details were exposed. Please retry; if it continues, contact BizzPro support.', code: 'ITEM_IMPORT_FAILED' });
   }
 });
 
@@ -593,7 +593,7 @@ router.post('/parties/preview', upload.single('file'), (req: Request, res: Respo
     res.json({ success: true, data: { rows: results, summary: { total: results.length, ok, errors } } });
   } catch (err: any) {
     logImportFailure('parties preview', err);
-    res.status(400).json({ error: 'Party preview could not be generated. Check that the file is a valid Excel file with the B-MAX party template columns.', code: 'PARTY_IMPORT_PREVIEW_FAILED' });
+    res.status(400).json({ error: 'Party preview could not be generated. Check that the file is a valid Excel file with the BizzPro party template columns.', code: 'PARTY_IMPORT_PREVIEW_FAILED' });
   }
 });
 
@@ -644,7 +644,7 @@ router.post('/parties/commit', (req: Request, res: Response) => {
     importRows();
     res.json({ success: true, data: { inserted, updated, skipped } });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -654,11 +654,11 @@ router.get('/opening-stock/template', (_req: Request, res: Response) => {
   try {
     const wb = XLSX.utils.book_new();
     const headers = ['Item Name*','Opening Stock*','Item Code (optional)','Batch Number (optional)','Packing (optional)','MFG Date (optional)','Expiry Date (optional)','Purchase Rate (optional)','MRP (optional)','Selling Rate (optional)','Unit 1 (optional)','Category Name (optional)','Company Name (optional)'];
-    const sample = ['Basmati Rice 5kg',100,'SKU-001','B240901','5 KG','2026-09-01','2027-09-01',380,450,450,'PCS','General','B-MAX Demo Company'];
+    const sample = ['Basmati Rice 5kg',100,'SKU-001','B240901','5 KG','2026-09-01','2027-09-01',380,450,450,'PCS','General','BizzPro Demo Company'];
     const ws = XLSX.utils.aoa_to_sheet([headers,sample]); ws['!cols']=headers.map(()=>({wch:27})); XLSX.utils.book_append_sheet(wb,ws,'Opening Stock');
-    const ins=XLSX.utils.aoa_to_sheet([['B-MAX — Opening Stock Import'],[''],['Only Item Name and Opening Stock are required.'],['Batch, packing, MFG/Expiry dates and rates are optional.'],['If batch tracking is enabled in B-MAX, a supplied Batch Number creates/updates the batch record.'],['If batch tracking is disabled, batch-specific fields are ignored; the item opening stock is still imported.'],['Multiple rows for the same item are allowed; their quantities are added.'],['Items are matched automatically by Item Name, regardless of Excel row order or spacing/case differences.'],['Item Code is optional and is used only to disambiguate duplicate item names.'],['Opening Stock quantities are added to the existing item stock; they do not replace the current quantity.'],['If the item is missing, B-MAX creates it automatically. Unit 1, Category and Company are also created automatically when supplied.'],['Do not change the column headers.']]); ins['!cols']=[{wch:100}]; XLSX.utils.book_append_sheet(wb,ins,'Instructions');
+    const ins=XLSX.utils.aoa_to_sheet([['BizzPro — Opening Stock Import'],[''],['Only Item Name and Opening Stock are required.'],['Batch, packing, MFG/Expiry dates and rates are optional.'],['If batch tracking is enabled in BizzPro, a supplied Batch Number creates/updates the batch record.'],['If batch tracking is disabled, batch-specific fields are ignored; the item opening stock is still imported.'],['Multiple rows for the same item are allowed; their quantities are added.'],['Items are matched automatically by Item Name, regardless of Excel row order or spacing/case differences.'],['Item Code is optional and is used only to disambiguate duplicate item names.'],['Opening Stock quantities are added to the existing item stock; they do not replace the current quantity.'],['If the item is missing, BizzPro creates it automatically. Unit 1, Category and Company are also created automatically when supplied.'],['Do not change the column headers.']]); ins['!cols']=[{wch:100}]; XLSX.utils.book_append_sheet(wb,ins,'Instructions');
     const buf=XLSX.write(wb,{type:'buffer',bookType:'xlsx'}); res.setHeader('Content-Disposition','attachment; filename="BMAX_opening_stock_template.xlsx"'); res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); res.send(buf);
-  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 
 router.post('/opening-stock/preview', upload.single('file'), (req: Request,res: Response)=>{
@@ -789,7 +789,7 @@ router.post('/opening-stock/commit',(req:Request,res:Response)=>{
 
 /* ─── OPENING BALANCE TEMPLATE / IMPORT ─────────────────────────────────── */
 router.get('/opening-balance/template', (_req: Request,res:Response)=>{
-  try{const wb=XLSX.utils.book_new(); const headers=['Party Name*','Opening Balance*','Balance Type (DEBIT/CREDIT, optional)','Party Code (optional)','Phone (optional)','Notes (optional)']; const sample=['ABC Traders',25000,'DEBIT','PARTY-00001','9876543210','Opening receivable']; const ws=XLSX.utils.aoa_to_sheet([headers,sample]); ws['!cols']=headers.map(()=>({wch:32})); XLSX.utils.book_append_sheet(wb,ws,'Opening Balance'); const ins=XLSX.utils.aoa_to_sheet([['B-MAX — Opening Balance Import'],[''],['Party Name and Opening Balance are required.'],['Balance Type is optional and defaults to DEBIT / To Receive.'],['Use CREDIT for To Pay.'],['Party Code or Phone can be used to identify a party when names are duplicated.'],['Do not change the column headers.']]); ins['!cols']=[{wch:100}]; XLSX.utils.book_append_sheet(wb,ins,'Instructions'); const buf=XLSX.write(wb,{type:'buffer',bookType:'xlsx'}); res.setHeader('Content-Disposition','attachment; filename="BMAX_opening_balance_template.xlsx"'); res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); res.send(buf);}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  try{const wb=XLSX.utils.book_new(); const headers=['Party Name*','Opening Balance*','Balance Type (DEBIT/CREDIT, optional)','Party Code (optional)','Phone (optional)','Notes (optional)']; const sample=['ABC Traders',25000,'DEBIT','PARTY-00001','9876543210','Opening receivable']; const ws=XLSX.utils.aoa_to_sheet([headers,sample]); ws['!cols']=headers.map(()=>({wch:32})); XLSX.utils.book_append_sheet(wb,ws,'Opening Balance'); const ins=XLSX.utils.aoa_to_sheet([['BizzPro — Opening Balance Import'],[''],['Party Name and Opening Balance are required.'],['Balance Type is optional and defaults to DEBIT / To Receive.'],['Use CREDIT for To Pay.'],['Party Code or Phone can be used to identify a party when names are duplicated.'],['Do not change the column headers.']]); ins['!cols']=[{wch:100}]; XLSX.utils.book_append_sheet(wb,ins,'Instructions'); const buf=XLSX.write(wb,{type:'buffer',bookType:'xlsx'}); res.setHeader('Content-Disposition','attachment; filename="BMAX_opening_balance_template.xlsx"'); res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); res.send(buf);}catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 
 router.post('/opening-balance/preview',upload.single('file'),(req:Request,res:Response)=>{try{const firmId=String(req.body.firmId||'').trim();if(!firmId)return res.status(400).json({error:'firmId required'});if(!req.file)return res.status(400).json({error:'Excel file required'});const wb=XLSX.read(req.file.buffer,{type:'buffer'});const ws=wb.Sheets[wb.SheetNames[0]];const rows=XLSX.utils.sheet_to_json(ws,{defval:''}) as any[];const out=rows.map((r:any,i:number)=>{const name=cellStr(r['Party Name*']||r['Party Name']);const amount=Number(r['Opening Balance*']??r['Opening Balance']);const type=cellStr(r['Balance Type (DEBIT/CREDIT, optional)']||r['Balance Type']).toLowerCase()||'debit';const code=cellStr(r['Party Code (optional)']||r['Party Code']);const phone=cellStr(r['Phone (optional)']||r['Phone']);if(!name)return{row:i+2,status:'error',error:'Party Name is required'};if(!Number.isFinite(amount)||amount<0)return{row:i+2,status:'error',error:'Opening Balance must be a non-negative number'};if(!['debit','credit'].includes(type))return{row:i+2,status:'error',error:'Balance Type must be DEBIT or CREDIT'};let party:any=null;if(code)party=db.prepare('SELECT id,name,partyCode,phone FROM parties WHERE firmId=? AND partyCode=? LIMIT 1').get(firmId,code);if(!party&&phone)party=db.prepare('SELECT id,name,partyCode,phone FROM parties WHERE firmId=? AND phone=? LIMIT 1').get(firmId,phone);if(!party){const a=db.prepare('SELECT id,name,partyCode,phone FROM parties WHERE firmId=? AND lower(name)=lower(?) AND isActive=1 ORDER BY id LIMIT 2').all(firmId,name) as any[];if(a.length===1)party=a[0];else if(a.length>1)return{row:i+2,status:'error',error:`Multiple parties match "${name}". Use Party Code or Phone.`};}return{row:i+2,status:'ok',partyId:party?.id||null,partyName:party?.name||name,partyCode:party?.partyCode||code,phone,amount,type,autoCreateParty:!party};});res.json({success:true,data:{rows:out}});}catch(err:any){res.status(400).json({error:`Unable to read opening balance Excel: ${err.message}`});}});

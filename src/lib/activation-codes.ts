@@ -85,7 +85,7 @@ const HASH_GROUPS: Record<string, string[]> = {
   ],
 };
 
-// Earlier fixed/reusable codes from the B-MAX master register. Plaintext values are never shipped.
+// Earlier fixed/reusable codes from the BizzPro master register. Plaintext values are never shipped.
 const LEGACY_HASH_GROUPS: Record<string, string[]> = {
   LEGACY_STARTER_1Y: ['e4711854821bcb031a3a049f74c43f4cdb1dd768a489f18f8b66a16ab8e8b431'],
   LEGACY_STARTER_3Y: ['b760a29f0579c79acf50223272cf27d7701a1998da17d6d22c400f3a7004e515'],

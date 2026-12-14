@@ -24,12 +24,12 @@ router.get('/:firmId/theme', (req: Request, res: Response) => {
     const cfg: any = {};
     for (const row of rows) cfg[row.settingKey] = row.settingValue;
     const savedMode = String(cfg.mode || '');
-    // B-MAX Light was removed; migrate legacy/unknown values to the approved Ultra default.
+    // BizzPro Light was removed; migrate legacy/unknown values to the approved Ultra default.
     const mode = THEME_MODES.includes(savedMode) ? savedMode : 'ultra';
     const enabled = cfg.enabled === undefined ? true : String(cfg.enabled) !== 'false';
     res.json({ success: true, data: { mode, enabled, modes: THEME_MODES } });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -55,7 +55,7 @@ router.put('/:firmId/theme', (req: Request, res: Response) => {
     upsert('enabled', enabled ? 'true' : 'false');
     res.json({ success: true, data: { mode, enabled, modes: THEME_MODES } });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -69,7 +69,7 @@ router.get('/:firmId', (req: Request, res: Response) => {
       obj[s.settingType][s.settingKey] = s.settingValue;
     }
     res.json({ success: true, data: obj });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // PUT update general settings
@@ -104,7 +104,7 @@ router.put('/:firmId', (req: Request, res: Response) => {
       }
     }
     res.json({ success: true, data: { inventory_global: { allowNegativeStock: getNegativeStockAllowed(req.params.firmId) } } });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 
@@ -117,7 +117,7 @@ router.get('/:firmId/ai', (req: Request, res: Response) => {
     // Remove obsolete cloud-AI credentials/configuration from earlier versions.
     db.prepare("DELETE FROM firm_settings WHERE firmId = ? AND settingType = 'ai' AND settingKey IN ('apiKey','provider','model')").run(req.params.firmId);
     res.json({ success:true, data:{ enabled: cfg.enabled === undefined ? true : String(cfg.enabled) !== 'false', engine:'ai-import' } });
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.put('/:firmId/ai', (req: Request, res: Response) => {
@@ -131,7 +131,7 @@ router.put('/:firmId/ai', (req: Request, res: Response) => {
     // Delete legacy cloud provider settings and any previously saved API key.
     db.prepare("DELETE FROM firm_settings WHERE firmId = ? AND settingType = 'ai' AND settingKey IN ('apiKey','provider','model')").run(firmId);
     res.json({ success:true, data:{ enabled, engine:'ai-import' } });
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Persist first-time AI item-name mappings per firm. The source name is normalized
@@ -142,7 +142,7 @@ router.get('/:firmId/ai/item-mappings', (req: Request, res: Response) => {
     const data:any = {};
     for (const r of rows) data[r.settingKey] = r.settingValue;
     res.json({success:true,data});
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.post('/:firmId/ai/item-mapping', (req: Request, res: Response) => {
@@ -155,7 +155,7 @@ router.post('/:firmId/ai/item-mapping', (req: Request, res: Response) => {
     if (existing) db.prepare("UPDATE firm_settings SET settingValue = ?, updatedAt = ? WHERE firmId = ? AND settingType = 'ai_item_mapping' AND settingKey = ?").run(itemId,new Date().toISOString(),req.params.firmId,key);
     else db.prepare("INSERT INTO firm_settings (id, firmId, settingType, settingKey, settingValue, updatedAt) VALUES (?, ?, 'ai_item_mapping', ?, ?, ?)").run(uuidv4(),req.params.firmId,key,itemId,new Date().toISOString());
     res.json({success:true,data:{sourceName,itemId}});
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 
@@ -258,7 +258,7 @@ router.get('/:firmId/transaction-templates', (req: Request, res: Response) => {
     let data:any = {};
     try { data = row?.settingValue ? JSON.parse(String(row.settingValue)) : {}; } catch { data = {}; }
     res.json({ success:true, data });
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.put('/:firmId/transaction-templates', (req: Request, res: Response) => {
@@ -322,7 +322,7 @@ router.get('/:firmId/transaction-templates/:transactionType/:formatId', (req: Re
     const raw = cfg?.designs?.[transactionType]?.[formatId];
     const design = raw ? cleanTemplateDesign(raw, formatId) : null;
     res.json({success:true,data:{firmId,transactionType,formatId,design,enabled:cfg?.enabled?.[transactionType]?.[formatId] !== false,isDefault:cfg?.defaults?.[transactionType] === formatId}});
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.put('/:firmId/transaction-templates/:transactionType/:formatId', (req: Request, res: Response) => {
@@ -357,14 +357,14 @@ router.get('/:firmId/transaction-templates/:transactionType/:formatId/context', 
     const banks:any[] = db.prepare('SELECT id, accountName, bankName, accountNumber, ifscCode, branchName, upiId, isActive FROM bank_accounts WHERE firmId = ? AND isActive = 1 ORDER BY accountName').all(firmId) as any[];
     const defaultBank = banks.find(b=>String(b?.upiId||'').trim()) || banks[0] || null;
     res.json({success:true,data:{firmId,transactionType,formatId,design,firm:firm||null,banks,defaultBank,enabled:cfg?.enabled?.[transactionType]?.[formatId] !== false,isDefault:cfg?.defaults?.[transactionType] === formatId}});
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.get('/:firmId/transaction-templates/qr', async (req: Request, res: Response) => {
   try {
     const vpa = String(req.query.vpa || '').trim();
     if (!/^[^@\s]+@[^@\s]+$/.test(vpa)) return res.status(400).json({error:'Enter a valid UPI ID (example: name@bank)'});
-    const name = String(req.query.name || 'B-MAX').slice(0, 100);
+    const name = String(req.query.name || 'BizzPro').slice(0, 100);
     const amountRaw = String(req.query.amount || '').trim();
     const amount = amountRaw && /^\d+(\.\d{1,2})?$/.test(amountRaw) ? amountRaw : '';
     const note = String(req.query.note || 'Payment').slice(0, 100);
@@ -380,13 +380,13 @@ router.get('/:firmId/transaction-templates/qr', async (req: Request, res: Respon
 // GET all module feature settings at once
 router.get('/:firmId/modules', (req: Request, res: Response) => {
   try { res.json({ success: true, data: getAllModuleSettings(req.params.firmId) }); }
-  catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // GET a single module's feature settings
 router.get('/:firmId/modules/:moduleKey', (req: Request, res: Response) => {
   try { res.json({ success: true, data: getModuleSettings(req.params.firmId, req.params.moduleKey) }); }
-  catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // PUT toggle a module's feature settings
@@ -468,14 +468,14 @@ router.put('/:firmId/modules/:moduleKey', (req: Request, res: Response) => {
     }
 
     res.json({ success: true, data: getModuleSettings(firmId, moduleKey) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // ── Item Master column visibility ─────────────────────────────────────────────
 router.get('/:firmId/item-columns', (req: Request, res: Response) => {
   try {
     res.json({ success:true, data:getItemColumnSettings(req.params.firmId), labels:ITEM_COLUMN_LABELS, keys:ITEM_COLUMN_KEYS });
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.put('/:firmId/item-columns', (req: Request, res: Response) => {
@@ -498,7 +498,7 @@ router.put('/:firmId/item-columns', (req: Request, res: Response) => {
 router.get('/:firmId/visibility', (req: Request, res: Response) => {
   try {
     res.json({ success: true, data: getVisibilitySettings(req.params.firmId) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 /**
@@ -517,7 +517,7 @@ router.put('/:firmId/visibility', (req: Request, res: Response) => {
     }
     setVisibilityBulk(firmId, updates);
     res.json({ success: true, data: getVisibilitySettings(firmId) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 /**
@@ -534,7 +534,7 @@ router.put('/:firmId/visibility/:moduleKey', (req: Request, res: Response) => {
     const visible = req.body.visible !== undefined ? !!req.body.visible : !(getVisibilitySettings(firmId) as any)[moduleKey];
     setVisibilityBulk(firmId, { [moduleKey]: visible } as any);
     res.json({ success: true, data: getVisibilitySettings(firmId) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 export default router;

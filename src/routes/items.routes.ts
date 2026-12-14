@@ -71,11 +71,11 @@ router.get('/export/excel', (req: Request, res: Response) => {
     }).map((h:string)=>({wch:Math.max(16,Math.min(34,h.length+4))}));
     XLSX.utils.book_append_sheet(wb, ws, 'Items');
     const info = XLSX.utils.aoa_to_sheet([
-      ['B-MAX — Item Master Export'],
+      ['BizzPro — Item Master Export'],
       [''],
       ['This export contains the current active item master for the selected firm.'],
       ['MRP is the item-level MRP. Batch-level MRP, when configured, remains stored separately and has priority during batch billing.'],
-      ['The file can be edited and re-imported using the B-MAX Items Import Template.']
+      ['The file can be edited and re-imported using the BizzPro Items Import Template.']
     ]);
     info['!cols']=[{wch:120}];
     XLSX.utils.book_append_sheet(wb, info, 'Instructions');
@@ -83,7 +83,7 @@ router.get('/export/excel', (req: Request, res: Response) => {
     res.setHeader('Content-Disposition', 'attachment; filename="bmax_item_master_export.xlsx"');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.send(buf);
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // GET all items
@@ -247,7 +247,7 @@ router.get('/', (req: Request, res: Response) => {
     if (paginated) return res.json({ success: true, data: items, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)), hasPrevious: page > 1, hasNext: offset + items.length < total } });
     res.json({ success: true, data: items });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -264,7 +264,7 @@ router.get('/:id/history', (req: Request, res: Response) => {
     q+=' ORDER BY d.documentDate DESC,d.createdAt DESC';
     const transactions=(db.prepare(q).all(params) as any[]).map(r=>({...r,direction:['purchase_invoice','purchase_return'].includes(r.documentType)?'purchase':['sale_invoice','sale_return'].includes(r.documentType)?'sale':'other'}));
     res.json({success:true,data:{item,transactions}});
-  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' })}
+  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' })}
 });
 
 // POST upload/update item image
@@ -309,7 +309,7 @@ router.put('/:id/opening-stock', (req: Request, res: Response) => {
     });
     tx();
     res.json({ success:true, data: db.prepare('SELECT * FROM items WHERE id=?').get(req.params.id) });
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // GET item by id
@@ -327,7 +327,7 @@ router.get('/:id', (req: Request, res: Response) => {
     if (requestedFirmId && String((item as any).firmId) !== requestedFirmId) return res.status(403).json({ error: 'Item does not belong to firm' });
     res.json({ success: true, data: item });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -426,7 +426,7 @@ router.post('/', (req: Request, res: Response) => {
     const item = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
     res.status(201).json({ success: true, data: item });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -519,7 +519,7 @@ router.put('/:id', (req: Request, res: Response) => {
     const item = db.prepare('SELECT * FROM items WHERE id = ?').get(req.params.id);
     res.json({ success: true, data: item });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -541,7 +541,7 @@ router.get('/:id/transaction-check', (req: Request, res: Response) => {
     const transactionCount=Number(deps.documents||0)+Number(deps.counterSales||0);
     const dependencyCount=transactionCount+Number(deps.stockTransfers||0)+Number(deps.jobWork||0)+Number(deps.batchesWithStock||0)+Number(deps.godownStock||0)+Number(deps.openingStock||0);
     res.json({success:true,data:{hasTransactions:transactionCount>0,transactionCount,hasDependencies:dependencyCount>0,dependencyCount,dependencies:deps,itemId:item.id,firmId}});
-  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 
 // Soft-delete only after the backend verifies every stock and transaction relationship.
@@ -564,7 +564,7 @@ router.delete('/:id', (req: Request, res: Response) => {
     const changed=db.prepare('UPDATE items SET isActive=0, updatedAt=? WHERE id=? AND firmId=? AND COALESCE(isActive,1)=1').run(new Date().toISOString(),item.id,firmId);
     if(!changed.changes) return res.status(409).json({error:'Item is already inactive.'});
     res.json({success:true,message:'Item moved to Recycle Bin'});
-  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 
 // GET stock summary
@@ -578,7 +578,7 @@ router.get('/stock/summary', (req: Request, res: Response) => {
     `).all([firmId]);
     res.json({ success: true, data: items });
   } catch (err: any) {
-    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });
   }
 });
 

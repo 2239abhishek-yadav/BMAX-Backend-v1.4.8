@@ -1,5 +1,5 @@
 /**
- * B-MAX commercial plan entitlements.
+ * BizzPro commercial plan entitlements.
  *
  * Tiering is intentionally cumulative:
  * Starter = 1, Business = 2, Professional = 3.

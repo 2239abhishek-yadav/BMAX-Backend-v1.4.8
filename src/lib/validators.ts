@@ -48,7 +48,7 @@ export function validateMobile(raw: unknown): ValidationResult {
   let national = digits;
   let countryCode = '';
 
-  // B-MAX stores international numbers as +<country code><10-digit national number>.
+  // BizzPro stores international numbers as +<country code><10-digit national number>.
   // The country code is excluded from the 10-digit limit. For legacy Indian data,
   // a plain 10-digit number remains valid and is normalized to +91.
   if (input.startsWith('+') || digits.length > 10) {

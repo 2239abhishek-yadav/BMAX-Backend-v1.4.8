@@ -14,7 +14,7 @@ function ensureItemCompanyTable(){
   }
 }
 
-router.get('/', (req: Request,res: Response)=>{ try { ensureItemCompanyTable(); const firmId=String(req.query.firmId||'').trim(); if(!firmId)return res.status(400).json({error:'firmId required'}); const data=db.prepare('SELECT id,firmId,name,createdAt,updatedAt,isActive FROM item_companies WHERE firmId=? AND COALESCE(isActive,1)=1 ORDER BY name COLLATE NOCASE').all(firmId); res.json({success:true,data}); } catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });} });
+router.get('/', (req: Request,res: Response)=>{ try { ensureItemCompanyTable(); const firmId=String(req.query.firmId||'').trim(); if(!firmId)return res.status(400).json({error:'firmId required'}); const data=db.prepare('SELECT id,firmId,name,createdAt,updatedAt,isActive FROM item_companies WHERE firmId=? AND COALESCE(isActive,1)=1 ORDER BY name COLLATE NOCASE').all(firmId); res.json({success:true,data}); } catch(e:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });} });
 
 router.post('/', (req: Request,res: Response)=>{
   try {
@@ -37,7 +37,7 @@ router.post('/', (req: Request,res: Response)=>{
     res.status(201).json({success:true,data:row});
   } catch(e:any){
     console.error('[item-companies] create failed:',e?.message||e);
-    res.status(500).json({success:false,error:'An unexpected error occurred. Please try again or contact B-MAX support.',code:'ITEM_COMPANY_CREATE_FAILED'});
+    res.status(500).json({success:false,error:'An unexpected error occurred. Please try again or contact BizzPro support.',code:'ITEM_COMPANY_CREATE_FAILED'});
   }
 });
 export default router;

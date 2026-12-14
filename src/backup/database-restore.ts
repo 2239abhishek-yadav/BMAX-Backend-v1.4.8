@@ -15,7 +15,7 @@ export function validateBackupFile(filePath: string) {
   const fd = fs.openSync(filePath, 'r');
   const header = Buffer.alloc(16);
   try { fs.readSync(fd, header, 0, 16, 0); } finally { fs.closeSync(fd); }
-  if (header.toString('binary') !== 'SQLite format 3\u0000') throw new Error('This is not a valid B-MAX SQLite database backup.');
+  if (header.toString('binary') !== 'SQLite format 3\u0000') throw new Error('This is not a valid BizzPro SQLite database backup.');
   const checkDb = new Database(filePath, { readonly: true, fileMustExist: true });
   try {
     const integrity = checkDb.pragma('integrity_check') as any[];
@@ -23,7 +23,7 @@ export function validateBackupFile(filePath: string) {
     const selfCheck=verifyBackupIntegrityManifest(checkDb);
     if(selfCheck.present && !selfCheck.verified) throw new Error('Backup self-verification failed.');
     const tables = new Set((checkDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as any[]).map(x => String(x.name)));
-    if (!tables.has('firms') || !tables.has('items') || !tables.has('documents')) throw new Error('Backup does not contain the required B-MAX business tables.');
+    if (!tables.has('firms') || !tables.has('items') || !tables.has('documents')) throw new Error('Backup does not contain the required BizzPro business tables.');
   } finally { checkDb.close(); }
   return { size: stat.size };
 }
@@ -156,11 +156,11 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
     // That behavior is a direct cause of apparently successful restores with
     // missing item attributes, stock detail, or transaction fields.
     for(const table of included){
-      if(!targetTables.has(table)) throw new Error(`This backup contains the business table ${table}, which this B-MAX version cannot restore. Update B-MAX before restoring.`);
+      if(!targetTables.has(table)) throw new Error(`This backup contains the business table ${table}, which this BizzPro version cannot restore. Update BizzPro before restoring.`);
       const sourceColumns=sourceCols.get(table)||new Set<string>();
       const destinationColumns=targetCols.get(table)||new Set<string>();
       const missing=[...sourceColumns].filter(column=>!destinationColumns.has(column));
-      if(missing.length) throw new Error(`Backup restore stopped safely: table ${table} has fields not supported by this B-MAX version (${missing.slice(0,5).join(', ')}). Update B-MAX before restoring.`);
+      if(missing.length) throw new Error(`Backup restore stopped safely: table ${table} has fields not supported by this BizzPro version (${missing.slice(0,5).join(', ')}). Update BizzPro before restoring.`);
     }
     const targetFirmTables=[...targetTables].filter(table=>targetCols.get(table)?.has('firmId')&&!excluded.has(table));
     // Allocate fresh primary keys for imported tenant rows. This prevents an

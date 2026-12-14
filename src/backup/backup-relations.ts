@@ -1,5 +1,5 @@
 /**
- * Legacy B-MAX tables that store tenant relationships without declaring a
+ * Legacy BizzPro tables that store tenant relationships without declaring a
  * SQLite FOREIGN KEY. Keep this list deliberately explicit: it is used only
  * by backup/restore to retain, prune, clear and remap known business links.
  */

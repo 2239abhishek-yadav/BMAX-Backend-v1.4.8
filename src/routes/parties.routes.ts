@@ -47,7 +47,7 @@ router.get('/', (req: Request, res: Response) => {
     q += ' ORDER BY p.name ASC';
     const parties = db.prepare(q).all(params);
     res.json({ success: true, data: parties });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.get('/cash-customer', (req: Request, res: Response) => {
@@ -56,7 +56,7 @@ router.get('/cash-customer', (req: Request, res: Response) => {
     if (!firmId) return res.status(400).json({ error: 'firmId required' });
     const party = ensureCashCustomer(firmId);
     res.json({ success: true, data: party });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 
@@ -224,7 +224,7 @@ router.get('/ledger-accounts', (req: Request, res: Response) => {
         {key:'sales_return',label:'Sales Return'}, {key:'purchase_return',label:'Purchase Return'}, {key:'other_income',label:'Other Income'}, {key:'duties_taxes',label:'Duties & Taxes'}
       ]
     }});
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Unified ledger detail for non-party accounts. Party accounts continue to use
@@ -296,7 +296,7 @@ router.get('/ledger-account/:accountType/:accountId', (req: Request, res: Respon
       return res.json({success:true,data:{account:{id:accountId,name:found.name,classification:accountType==='employee'?'Employees / Staff':'Field Staff / Commission Agents',accountType},openingBalance:0,currentBalance:0,ledger:[]}});
     }
     return res.status(400).json({error:'Unsupported ledger account'});
-  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' });}
+  } catch(err:any){res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' });}
 });
 
 router.get('/:id', (req: Request, res: Response) => {
@@ -322,14 +322,14 @@ router.get('/:id', (req: Request, res: Response) => {
     const advanceAvailable = Math.max(0, Number(advanceRow?.customerAdvance || 0));
     const supplierAdvanceAvailable = Math.max(0, Number(advanceRow?.supplierAdvance || 0));
     res.json({ success: true, data: { ...party as any, salesTotal, purchasesTotal, paymentsIn, paymentsOut, totalPaid: paymentsIn, advanceAvailable, supplierAdvanceAvailable } });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.post('/', (req: Request, res: Response) => {
   try {
     const now = new Date().toISOString();
     const id = uuidv4();
-    let { firmId, name, type = 'customer', partyKind = 'B2B', partyCode, phone, whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit = 0, creditDays = 15, openingBalance = 0, openingBalanceType = 'debit', balancingMethod = 'bill_by_bill', assignedRateKey = null } = req.body;
+    let { firmId, name, type = 'customer', partyKind = 'B2B', partyCode, phone, alternatePhone, dateOfBirth, customerCategory = 'normal', defaultDiscountValue = 0, defaultDiscountType = 'percentage', whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit = 0, creditDays = 15, openingBalance = 0, openingBalanceType = 'debit', balancingMethod = 'bill_by_bill', assignedRateKey = null } = req.body;
     if (!firmId || !name) return res.status(400).json({ error: 'firmId and name required' });
     partyKind = partyKind === 'B2C' ? 'B2C' : 'B2B';
     if (partyKind === 'B2C') { type='customer'; email=null; gstin=null; pan=null; groupId=null; creditLimit=0; creditDays=0; openingBalance=0; assignedRateKey=null; }
@@ -347,14 +347,17 @@ router.post('/', (req: Request, res: Response) => {
     const mobileCheck = validateMobile(phone);
     if (!mobileCheck.valid) return res.status(400).json({ error: mobileCheck.error });
     phone = mobileCheck.value;
+    const alternateMobileCheck = validateMobile(alternatePhone);
+    if (!alternateMobileCheck.valid) return res.status(400).json({ error: `Additional number: ${alternateMobileCheck.error}` });
+    alternatePhone = alternateMobileCheck.value;
     if (partyKind === 'B2C' && phone) {
       const duplicate = db.prepare("SELECT id FROM parties WHERE firmId=? AND partyKind='B2C' AND phone=? AND isActive=1 LIMIT 1").get(firmId, phone);
       if (duplicate) return res.status(409).json({ error: 'This B2C customer phone number is already registered.' });
     }
 
-    db.prepare('INSERT INTO parties (id, firmId, name, type, partyKind, partyCode, phone, whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType, balancingMethod, assignedRateKey, isActive, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)').run(id, firmId, name, type, partyKind, partyCode, phone, whatsappNumber || null, alternateCode || null, relationCode || null, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType === 'credit' ? 'credit' : 'debit', balancingMethod, (partyKind==='B2B' && ['customer','both'].includes(type) && /^[A-H]$/.test(String(assignedRateKey||'')) ? String(assignedRateKey) : null), now, now);
+    db.prepare('INSERT INTO parties (id, firmId, name, type, partyKind, partyCode, phone, alternatePhone, dateOfBirth, customerCategory, defaultDiscountValue, defaultDiscountType, whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType, balancingMethod, assignedRateKey, isActive, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)').run(id, firmId, name, type, partyKind, partyCode, phone, alternatePhone || null, dateOfBirth || null, customerCategory === 'premium' ? 'premium' : 'normal', Math.max(0, Number(defaultDiscountValue) || 0), defaultDiscountType === 'amount' ? 'amount' : 'percentage', whatsappNumber || null, alternateCode || null, relationCode || null, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType === 'credit' ? 'credit' : 'debit', balancingMethod, (partyKind==='B2B' && ['customer','both'].includes(type) && /^[A-H]$/.test(String(assignedRateKey||'')) ? String(assignedRateKey) : null), now, now);
     res.status(201).json({ success: true, data: db.prepare('SELECT * FROM parties WHERE id = ?').get(id) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Set opening balance independently without requiring the full party payload.
@@ -368,13 +371,13 @@ router.put('/:id/opening-balance', (req: Request, res: Response) => {
     if (!party || party.firmId !== firmId) return res.status(404).json({ error: 'Party not found' });
     db.prepare('UPDATE parties SET openingBalance=?, openingBalanceType=?, updatedAt=? WHERE id=? AND firmId=?').run(openingBalance, openingBalanceType, new Date().toISOString(), req.params.id, firmId);
     res.json({ success:true, data: db.prepare('SELECT * FROM parties WHERE id=?').get(req.params.id) });
-  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err:any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.put('/:id', (req: Request, res: Response) => {
   try {
     const now = new Date().toISOString();
-    let { name, type, partyKind='B2B', partyCode, phone, whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType='debit', balancingMethod = 'bill_by_bill', isActive, assignedRateKey = null } = req.body;
+    let { name, type, partyKind='B2B', partyCode, phone, alternatePhone, dateOfBirth, customerCategory = 'normal', defaultDiscountValue = 0, defaultDiscountType = 'percentage', whatsappNumber, alternateCode, relationCode, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType='debit', balancingMethod = 'bill_by_bill', isActive, assignedRateKey = null } = req.body;
 
     creditLimit = Math.max(0, Number(creditLimit) || 0);
     creditDays = Math.max(0, Math.min(3650, Math.floor(Number(creditDays) || 0)));
@@ -388,10 +391,13 @@ router.put('/:id', (req: Request, res: Response) => {
     const mobileCheck = validateMobile(phone);
     if (!mobileCheck.valid) return res.status(400).json({ error: mobileCheck.error });
     phone = mobileCheck.value;
+    const alternateMobileCheck = validateMobile(alternatePhone);
+    if (!alternateMobileCheck.valid) return res.status(400).json({ error: `Additional number: ${alternateMobileCheck.error}` });
+    alternatePhone = alternateMobileCheck.value;
 
-    db.prepare('UPDATE parties SET name=?, type=?, partyKind=?, partyCode=?, phone=?, whatsappNumber=?, alternateCode=?, relationCode=?, email=?, gstin=?, pan=?, address=?, city=?, state=?, pincode=?, groupId=?, creditLimit=?, creditDays=?, openingBalance=?, openingBalanceType=?, balancingMethod=?, assignedRateKey=?, isActive=?, updatedAt=? WHERE id=?').run(name, type, partyKind, partyCode || null, phone, whatsappNumber || null, alternateCode || null, relationCode || null, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType==='credit'?'credit':'debit', balancingMethod, (partyKind==='B2B' && ['customer','both'].includes(type) && /^[A-H]$/.test(String(assignedRateKey||'')) ? String(assignedRateKey) : null), isActive ? 1 : 0, now, req.params.id);
+    db.prepare('UPDATE parties SET name=?, type=?, partyKind=?, partyCode=?, phone=?, alternatePhone=?, dateOfBirth=?, customerCategory=?, defaultDiscountValue=?, defaultDiscountType=?, whatsappNumber=?, alternateCode=?, relationCode=?, email=?, gstin=?, pan=?, address=?, city=?, state=?, pincode=?, groupId=?, creditLimit=?, creditDays=?, openingBalance=?, openingBalanceType=?, balancingMethod=?, assignedRateKey=?, isActive=?, updatedAt=? WHERE id=?').run(name, type, partyKind, partyCode || null, phone, alternatePhone || null, dateOfBirth || null, customerCategory === 'premium' ? 'premium' : 'normal', Math.max(0, Number(defaultDiscountValue) || 0), defaultDiscountType === 'amount' ? 'amount' : 'percentage', whatsappNumber || null, alternateCode || null, relationCode || null, email, gstin, pan, address, city, state, pincode, groupId, creditLimit, creditDays, openingBalance, openingBalanceType==='credit'?'credit':'debit', balancingMethod, (partyKind==='B2B' && ['customer','both'].includes(type) && /^[A-H]$/.test(String(assignedRateKey||'')) ? String(assignedRateKey) : null), isActive ? 1 : 0, now, req.params.id);
     res.json({ success: true, data: db.prepare('SELECT * FROM parties WHERE id = ?').get(req.params.id) });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 router.delete('/:id', (req: Request, res: Response) => {
@@ -409,7 +415,7 @@ router.delete('/:id', (req: Request, res: Response) => {
     const changed=db.prepare('UPDATE parties SET isActive=0,updatedAt=? WHERE id=? AND firmId=? AND COALESCE(isActive,1)=1').run(new Date().toISOString(),party.id,party.firmId);
     if(!changed.changes)return res.status(409).json({error:'Party is already inactive.'});
     res.json({success:true,message:'Party moved to Recycle Bin'});
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Party statement
@@ -424,7 +430,7 @@ router.get('/:id/statement', (req: Request, res: Response) => {
     const docs = db.prepare(q).all(params);
     const payments = db.prepare('SELECT * FROM payments WHERE partyId = ? AND COALESCE(isDeleted,0)=0 ORDER BY paymentDate ASC').all(req.params.id);
     res.json({ success: true, data: { documents: docs, payments } });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 // Dedicated recent transaction history for the billing panel. Keep this endpoint
@@ -620,7 +626,7 @@ router.get('/:id/ledger', (req: Request, res: Response) => {
         ledger
       }
     });
-  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact B-MAX support.', code: 'INTERNAL_ERROR' }); }
+  } catch (err: any) { res.status(500).json({ error: 'An unexpected error occurred. Please try again or contact BizzPro support.', code: 'INTERNAL_ERROR' }); }
 });
 
 export default router;

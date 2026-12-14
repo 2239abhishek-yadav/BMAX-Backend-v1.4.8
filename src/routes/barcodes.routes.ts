@@ -122,6 +122,6 @@ router.post('/print-preview',(req:Request,res:Response)=>{
     catch(err:any){ return res.status(413).json({error:err?.message||'Print job is too large.'}); }
     if(!labels.length)return res.status(400).json({error:'No barcode labels available'});
     res.json({success:true,data:{labels,barcodeMode:mode,copies:labels.length,rows:eligible.map((row:any)=>({itemId:row.itemId,itemName:row.itemName||'Item',itemCode:row.itemCode||'',barcode:mode==='batch'?row.batchBarcode:(row.itemBarcode||row.itemCode||''),batchId:row.batchId||null,batchNumber:row.batchNumber||'',quantity:row.quantity,mrp:row.batchMrp??row.itemMrp??0,sellingRate:row.batchSellingRate??row.itemSellingRate??0,purchaseRate:row.batchPurchaseRate??row.itemPurchaseRate??0,expiryMonth:row.expiryMonth||'',expiryYear:row.expiryYear||'',mfgDate:row.mfgDate||'',packing:row.packing||''})),skippedRows}});
-  }catch(err:any){res.status(500).json({error:'An unexpected error occurred. Please try again or contact B-MAX support.'});}
+  }catch(err:any){res.status(500).json({error:'An unexpected error occurred. Please try again or contact BizzPro support.'});}
 });
 export default router;

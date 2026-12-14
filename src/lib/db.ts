@@ -799,7 +799,7 @@ export function initializeDatabase() {
   } catch (e) { console.error('[DB] transferNumber migration failed:', (e as any).message); }
 
   // In-place migration: fix the legacy parties.openingBalanceType CHECK constraint.
-  // Older B-MAX builds accidentally constrained `type` instead of `openingBalanceType`.
+  // Older BizzPro builds accidentally constrained `type` instead of `openingBalanceType`.
   // SQLite cannot ALTER a CHECK constraint, so rebuild the table only when the legacy
   // schema is detected. Existing party data is preserved; invalid balance types default to debit.
   try {
@@ -1018,7 +1018,7 @@ export function initializeDatabase() {
     console.warn('[DB] firms.cashInHand migration skipped:', (e as any).message);
   }
 
-  // B-MAX 1.13.58 item-company master. Company is optional and firm-scoped.
+  // BizzPro 1.13.58 item-company master. Company is optional and firm-scoped.
   try {
     db.exec(`CREATE TABLE IF NOT EXISTS item_companies (
       id TEXT PRIMARY KEY, firmId TEXT NOT NULL, name TEXT NOT NULL,
@@ -1094,6 +1094,11 @@ export function initializeDatabase() {
     if (!partyCols.includes('alternateCode')) db.exec('ALTER TABLE parties ADD COLUMN alternateCode TEXT');
     if (!partyCols.includes('relationCode')) db.exec('ALTER TABLE parties ADD COLUMN relationCode TEXT');
     if (!partyCols.includes('balancingMethod')) db.exec("ALTER TABLE parties ADD COLUMN balancingMethod TEXT DEFAULT 'bill_by_bill'");
+    if (!partyCols.includes('alternatePhone')) db.exec('ALTER TABLE parties ADD COLUMN alternatePhone TEXT');
+    if (!partyCols.includes('dateOfBirth')) db.exec('ALTER TABLE parties ADD COLUMN dateOfBirth TEXT');
+    if (!partyCols.includes('customerCategory')) db.exec("ALTER TABLE parties ADD COLUMN customerCategory TEXT DEFAULT 'normal'");
+    if (!partyCols.includes('defaultDiscountValue')) db.exec('ALTER TABLE parties ADD COLUMN defaultDiscountValue REAL DEFAULT 0');
+    if (!partyCols.includes('defaultDiscountType')) db.exec("ALTER TABLE parties ADD COLUMN defaultDiscountType TEXT DEFAULT 'percentage'");
     const firms = db.prepare('SELECT id FROM firms').all() as any[];
     for (const firm of firms) {
       let b2b = 0, b2c = 0;

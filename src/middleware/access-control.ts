@@ -93,7 +93,7 @@ export function accessControl(req:Request,res:Response,next:NextFunction){
     const tier = planTier(subscription.state.planCode, subscription.state.status);
     if (tier !== null && tier < requiredTier) {
       return res.status(403).json({
-        error: 'This feature is not included in your current B-MAX plan.',
+        error: 'This feature is not included in your current BizzPro plan.',
         code: 'PLAN_FEATURE_LOCKED',
         requiredTier,
         currentPlan: subscription.state.planName || subscription.state.planCode || null,
@@ -119,7 +119,7 @@ export function accessControl(req:Request,res:Response,next:NextFunction){
   const isMutation = resolvedAction !== 'view';
   if (!subscription.allowed && isMutation && transactionModules.has(module)) {
     return res.status(402).json({
-      error: subscription.reason || 'Your B-MAX trial/subscription does not allow new transaction entries.',
+      error: subscription.reason || 'Your BizzPro trial/subscription does not allow new transaction entries.',
       code: '',
       module,
       action: actionFor(req.method),
@@ -144,7 +144,7 @@ export function accessControl(req:Request,res:Response,next:NextFunction){
     const licensedCompanyCount = Math.max(0, Math.floor(Number(subscription.state?.maxFirms || 0)));
     if (licensedCompanyCount < 1) {
       return res.status(403).json({
-        error: 'This license does not include a company enabled for transactions. Contact B-MAX support.',
+        error: 'This license does not include a company enabled for transactions. Contact BizzPro support.',
         code: 'NO_LICENSED_COMPANY_SLOT',
         readOnlyTransactions: true,
       });

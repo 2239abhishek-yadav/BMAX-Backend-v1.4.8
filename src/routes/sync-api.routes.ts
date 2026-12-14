@@ -49,7 +49,7 @@ function sendError(res: Response, error: any, requestId: string, stage: string) 
   const safeStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502;
   const quotaLimited = String(error?.code || '') === 'BMAX_DB_CONNECTION_QUOTA_EXCEEDED';
   if (quotaLimited) res.setHeader('Retry-After', '3600');
-  console.error('[B-MAX Sync API]', { requestId, stage, status: quotaLimited ? 503 : safeStatus, code: String(error?.code || 'SYNC_API_ERROR'), message: String(error?.message || 'Synchronization request failed').slice(0, 240), upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, upstreamDiagnostic: error?.upstreamDiagnostic });
+  console.error('[BizzPro Sync API]', { requestId, stage, status: quotaLimited ? 503 : safeStatus, code: String(error?.code || 'SYNC_API_ERROR'), message: String(error?.message || 'Synchronization request failed').slice(0, 240), upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, upstreamDiagnostic: error?.upstreamDiagnostic });
   return res.status(quotaLimited ? 503 : safeStatus).json({ success: false, error: quotaLimited ? 'Cloud storage is temporarily rate-limited by the hosting database. Your local changes are safe and queued; retry after the hosting limit resets.' : String(error?.message || 'Synchronization request failed.'), code: String(error?.code || 'SYNC_API_ERROR'), retryAfterSeconds: quotaLimited ? 3600 : undefined, requestId, stage, upstreamRequestId: String(error?.upstreamRequestId || '') || undefined, diagnostic: error?.upstreamDiagnostic });
 }
 
@@ -70,7 +70,7 @@ router.post('/devices/register', async (req: Request, res: Response) => {
   try {
     const identity = session(req);
     const deviceId = String(req.body?.deviceId || '').trim();
-    if (!/^(?:BMAX-[A-Za-z0-9][A-Za-z0-9._:-]{11,123}|[A-Za-z0-9][A-Za-z0-9._:-]{19,127})$/i.test(deviceId)) return res.status(400).json({ success: false, error: 'A valid B-MAX device identity is required.', code: 'INVALID_DEVICE_IDENTITY', requestId });
+    if (!/^(?:BMAX-[A-Za-z0-9][A-Za-z0-9._:-]{11,123}|[A-Za-z0-9][A-Za-z0-9._:-]{19,127})$/i.test(deviceId)) return res.status(400).json({ success: false, error: 'A valid BizzPro device identity is required.', code: 'INVALID_DEVICE_IDENTITY', requestId });
     const data = await callDurableStore('sync_exchange', { ...identity, deviceId, cursor: 0, baselineCursor: 0, changes: [] }, requestId);
     return res.json({ success: true, data: { ...data, deviceId, firmId: identity.firmId, registered: true }, requestId });
   } catch (error: any) { return sendError(res, error, requestId, 'device-registration'); }
@@ -87,14 +87,25 @@ router.post('/exchange', async (req: Request, res: Response) => {
     const cursor = Math.max(0, Math.floor(Number(req.body?.cursor) || 0));
     const baselineCursor = Math.max(0, Math.floor(Number(req.body?.baselineCursor) || 0));
     const deviceId = String(req.body?.deviceId || '').trim();
-    if (!/^(?:BMAX-[A-Za-z0-9][A-Za-z0-9._:-]{11,123}|[A-Za-z0-9][A-Za-z0-9._:-]{19,127})$/i.test(deviceId)) return res.status(400).json({ success: false, error: 'A valid B-MAX device identity is required.', code: 'INVALID_DEVICE_IDENTITY', requestId });
+    if (!/^(?:BMAX-[A-Za-z0-9][A-Za-z0-9._:-]{11,123}|[A-Za-z0-9][A-Za-z0-9._:-]{19,127})$/i.test(deviceId)) return res.status(400).json({ success: false, error: 'A valid BizzPro device identity is required.', code: 'INVALID_DEVICE_IDENTITY', requestId });
     const ids = Array.from(new Set(changes.map((change: any) => String(change?.deviceId || '').trim()).filter(Boolean)));
     if (ids.some(id => id !== deviceId)) return res.status(400).json({ success: false, error: 'Every event in a batch must originate from the authenticated device.', code: 'DEVICE_IDENTITY_MISMATCH', requestId });
     // Company metadata registration is folded into the same public exchange
     // request so the desktop has no second account endpoint dependency.
     // Company registration is folded into the same PHP sync_exchange request;
     // do not open a second Hostinger MySQL connection for every manual sync.
-    const data: any = await callDurableStore('sync_exchange', { ...identity, deviceId, cursor, baselineCursor, changes }, requestId);
+    const registration: Record<string, unknown> = {};
+    if (req.body?.registerCompany === true) {
+      const firmName = String(req.body?.firmName || '').trim();
+      const company = req.body?.company;
+      if (!firmName || firmName.length > 200 || (!company || typeof company !== 'object' || Array.isArray(company))) {
+        return res.status(400).json({ success: false, error: 'Valid company metadata is required for first synchronization.', code: 'INVALID_COMPANY_METADATA', requestId });
+      }
+      registration.registerCompany = true;
+      registration.firmName = firmName;
+      registration.company = company;
+    }
+    const data: any = await callDurableStore('sync_exchange', { ...identity, ...registration, deviceId, cursor, baselineCursor, changes }, requestId);
     // Only wake other company devices after the durable MySQL transaction has
     // accepted the event IDs. WebSocket frames contain IDs/cursor, never payloads.
     const acceptedIds = Array.isArray(data?.acceptedChangeIds) ? data.acceptedChangeIds.map((id: any) => String(id)).filter(Boolean) : [];

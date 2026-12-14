@@ -1,5 +1,5 @@
 /**
- * B-MAX CRM domain service.
+ * BizzPro CRM domain service.
  * Single source of truth for loyalty schema, earning, availability and redemption.
  */
 import { db } from './db';

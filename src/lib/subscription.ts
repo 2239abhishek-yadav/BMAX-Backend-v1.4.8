@@ -37,7 +37,7 @@ export interface SubscriptionState {
 const LICENSE_SERVER_URL = String(
   process.env.BMAX_LICENSE_SERVER_URL || 'https://bmax-backend-v1-4-8.onrender.com'
 ).replace(/\/$/, '');
-// Current B-MAX desktop distribution uses the embedded backend registry.
+// Current BizzPro desktop distribution uses the embedded backend registry.
 // Central licensing is deliberately disabled in this offline-code build so a
 // stale developer/host environment can never divert activation away from the
 // 90-code registry. A future server build should use a separate source/config.
@@ -102,7 +102,7 @@ function ensureStateTable() {
   if (!has('additionalFirms')) db.exec('ALTER TABLE subscription_state ADD COLUMN additionalFirms INTEGER DEFAULT 0');
   if (!has('additionalGst')) db.exec('ALTER TABLE subscription_state ADD COLUMN additionalGst INTEGER DEFAULT 0');
 
-  // Critical migration for databases created by older B-MAX builds.
+  // Critical migration for databases created by older BizzPro builds.
   // Those builds could have subscription_state without activationId/serverVerified,
   // while current activation and add-on flows persist/read both fields.
   // Never assume CREATE TABLE IF NOT EXISTS upgrades an existing table.
@@ -402,7 +402,7 @@ export async function startTrialAfterCompanyCreation(email?: string): Promise<Su
       expiresAt: expiresAt.toISOString(),
       isLifetime: false,
       planCode: 'TRIAL',
-      planName: `B-MAX ${TRIAL_DAYS}-Day Free Trial`,
+      planName: `BizzPro ${TRIAL_DAYS}-Day Free Trial`,
       durationCode: `${TRIAL_DAYS}D`,
       maxFirms: null,
       maxUsers: null,
@@ -448,7 +448,7 @@ export async function ensureSubscription(email?: string): Promise<SubscriptionSt
             activatedAt: local.activatedAt || startedAt.toISOString(),
             expiresAt: policyExpiry.toISOString(),
             planCode: 'TRIAL',
-            planName: 'B-MAX 15-Day Free Trial',
+            planName: 'BizzPro 15-Day Free Trial',
             durationCode: '15D',
             cachedUntil: policyExpiry.toISOString(),
           });
@@ -562,10 +562,10 @@ export async function activateSubscription(licenseKey: string, email?: string, a
   }
   const currentIsActive = current.status === 'active' && (current.isLifetime || !current.expiresAt || new Date(current.expiresAt) > new Date());
   if (currentIsActive && !allowOverride) {
-    throw Object.assign(new Error('An active B-MAX subscription is already present. Please review the renewal/upgrade details before applying the new code.'), { status: 409, code: 'CONFIRM_RENEWAL_UPGRADE_REQUIRED' });
+    throw Object.assign(new Error('An active BizzPro subscription is already present. Please review the renewal/upgrade details before applying the new code.'), { status: 409, code: 'CONFIRM_RENEWAL_UPGRADE_REQUIRED' });
   }
 
-  // The B-MAX backend is authoritative for the current desktop build.
+  // The BizzPro backend is authoritative for the current desktop build.
   // The fixed registry contains the supplied activation codes; the frontend
   // never verifies codes. A central licensing server is opt-in only.
   if (!USE_CENTRAL_LICENSE_SERVER) {
@@ -613,7 +613,7 @@ export async function activateSubscription(licenseKey: string, email?: string, a
     if (status >= 400 && status < 500) {
       throw Object.assign(new Error('Invalid activation code. Please check the code and try again.'), { status: 400, code: 'INVALID_ACTIVATION_CODE' });
     }
-    throw Object.assign(new Error('Unable to verify the activation code. Please try again when the B-MAX licensing server is available.'), { status: 503, code: 'LICENSE_SERVER_UNAVAILABLE' });
+    throw Object.assign(new Error('Unable to verify the activation code. Please try again when the BizzPro licensing server is available.'), { status: 503, code: 'LICENSE_SERVER_UNAVAILABLE' });
   }
 
   const remoteStatus = String(payload?.status || '').toLowerCase();
@@ -652,7 +652,7 @@ export function previewAddonActivation(addonCode: string, addonType = 'ADDITIONA
   const requestedType = String(addonType || '').trim().toUpperCase();
   const allowedTypes = new Set(['ADDITIONAL_USER','ADDITIONAL_COMPANY']);
   if (current.status !== 'active' || !current.planCode || !current.durationCode) {
-    throw Object.assign(new Error('An active paid B-MAX plan is required before an add-on can be activated.'), { status: 409, code: 'ADDON_REQUIRES_ACTIVE_PLAN' });
+    throw Object.assign(new Error('An active paid BizzPro plan is required before an add-on can be activated.'), { status: 409, code: 'ADDON_REQUIRES_ACTIVE_PLAN' });
   }
   const verified = verifyEmbeddedAddonCode(addonCode);
   if (!verified || !allowedTypes.has(verified.addonType)) {
@@ -744,7 +744,7 @@ export function getSubscriptionAccess(): { allowed: boolean; readOnly: boolean; 
     state.maxUsers = limits.users + Number(state.additionalUsers || 0);
   }
   if (!state) {
-    return { allowed: false, readOnly: true, reason: 'A valid B-MAX subscription is required.', state: null };
+    return { allowed: false, readOnly: true, reason: 'A valid BizzPro subscription is required.', state: null };
   }
 
   const now = new Date();
@@ -759,7 +759,7 @@ export function getSubscriptionAccess(): { allowed: boolean; readOnly: boolean; 
     return {
       allowed: false,
       readOnly: true,
-      reason: 'Your B-MAX subscription has expired. Please renew your subscription to create or modify data.',
+      reason: 'Your BizzPro subscription has expired. Please renew your subscription to create or modify data.',
       state: getLocalSubscriptionState(),
     };
   }
@@ -772,19 +772,19 @@ export function getSubscriptionAccess(): { allowed: boolean; readOnly: boolean; 
     return {
       allowed: false,
       readOnly: true,
-      reason: `Your 15-day B-MAX free trial has expired. Please renew your subscription to create or modify data.`,
+      reason: `Your 15-day BizzPro free trial has expired. Please renew your subscription to create or modify data.`,
       state: getLocalSubscriptionState(),
     };
   }
 
   const blockedStatus = String(state.status || '').toLowerCase();
   const blockedReason = blockedStatus === 'revoked'
-    ? 'This B-MAX license has been revoked by the administrator.'
+    ? 'This BizzPro license has been revoked by the administrator.'
     : blockedStatus === 'suspended'
-      ? 'This B-MAX license is suspended by the administrator.'
+      ? 'This BizzPro license is suspended by the administrator.'
       : blockedStatus === 'inactive'
-        ? 'No active B-MAX license is assigned to this account.'
-        : 'This B-MAX subscription does not permit new transactions.';
+        ? 'No active BizzPro license is assigned to this account.'
+        : 'This BizzPro subscription does not permit new transactions.';
   return { allowed: false, readOnly: true, reason: blockedReason, state };
 }
 
