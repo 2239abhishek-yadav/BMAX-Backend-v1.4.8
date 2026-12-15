@@ -3,10 +3,18 @@ import { initializeOfflineFirst } from './offline-first';
 import { getDeviceIdentity } from './device';
 
 export const SYNC_TABLES = [
-  'firms','gst_registrations','firm_users','categories','units','items','groups','parties',
-  'documents','document_items','payments','payment_allocations','bank_accounts','expenses',
-  'godowns','inventory_stock','employees','attendance','payroll_runs','payroll_items',
-  'projects','agents','reminders','firm_settings','series','cheques','users'
+  'firms','gst_registrations','categories','units','item_companies','items','groups','parties',
+  'documents','document_audit_logs','document_items','counter_sales','counter_sale_items',
+  'payments','payment_allocations','bank_accounts','bank_transactions','expenses',
+  'godowns','inventory_batches','inventory_stock','inventory_batch_stock','employees','attendance',
+  'payroll_runs','payroll_items','leave_requests','accommodations','employee_leave_policies','employee_advances_loans',
+  'projects','agents','reminders','firm_settings','series','cheques',
+  'crm_leads','crm_lead_activities','crm_approval_rules','crm_loyalty_rules','crm_loyalty_ledger',
+  'stock_transfers','stock_transfer_items','job_work_orders','manufacturing_boms','manufacturing_bom_items',
+  'manufacturing_bom_byproducts','manufacturing_entries','manufacturing_entry_items',
+  'manufacturing_entry_byproducts','manufacturing_movements','physical_stock_sessions','physical_stock_items',
+  'gst_2a_entries','gst_2b_entries','gst_import_history','gst_composition_rates','gst_itc_adjustments',
+  'utility_settings','utility_financial_years','job_work_lines','job_work_movements','document_number_counters'
 ];
 
 export function initializeSyncSchema(db: any) {
@@ -162,8 +170,8 @@ export function initializeSyncSchema(db: any) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as any[];
     if (!cols.some(c=>c.name==='id')) continue;
     const hasFirm = cols.some(c=>c.name==='firmId');
-    const firmNew = hasFirm ? 'NEW.firmId' : table === 'firms' ? 'NEW.id' : 'NULL';
-    const firmOld = hasFirm ? 'OLD.firmId' : table === 'firms' ? 'OLD.id' : 'NULL';
+    const firmNew = hasFirm ? 'NEW.firmId' : table === 'firms' ? 'NEW.id' : table === 'payroll_items' ? '(SELECT firmId FROM payroll_runs WHERE id=NEW.payrollRunId)' : table === 'job_work_lines' || table === 'job_work_movements' ? '(SELECT firmId FROM job_work_orders WHERE id=NEW.orderId)' : 'NULL';
+    const firmOld = hasFirm ? 'OLD.firmId' : table === 'firms' ? 'OLD.id' : table === 'payroll_items' ? '(SELECT firmId FROM payroll_runs WHERE id=OLD.payrollRunId)' : table === 'job_work_lines' || table === 'job_work_movements' ? '(SELECT firmId FROM job_work_orders WHERE id=OLD.orderId)' : 'NULL';
     const updatedNew = cols.some(c=>c.name==='updatedAt') ? 'COALESCE(NEW.updatedAt,datetime(\'now\'))' : "datetime('now')";
     db.exec(`
       CREATE TRIGGER IF NOT EXISTS trg_sync_${table}_ai AFTER INSERT ON ${table}

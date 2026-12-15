@@ -112,9 +112,48 @@ router.get('/health', async (_req: Request, res: Response) => {
   try {
     const data = await callHostinger({ action: 'diagnostics' }, requestId);
     const backupTable = data?.tables?.bmax_customer_backups;
-    const ready = data?.databaseConnection === 'ok' && backupTable?.exists === true && Array.isArray(backupTable?.missingColumns) && backupTable.missingColumns.length === 0 && data?.backupStorageConfigured === true;
-    return res.status(ready ? 200 : 503).json({ success: ready, service: 'bmax-cloud-backup', durableStore: data?.databaseConnection || 'unknown', backupStorageConfigured: data?.backupStorageConfigured === true, backupTable, requestId: data?.requestId || requestId });
+    const chainTable = data?.tables?.bmax_cloud_backup_checkpoints;
+    const ready = data?.databaseConnection === 'ok' && backupTable?.exists === true && Array.isArray(backupTable?.missingColumns) && backupTable.missingColumns.length === 0 && chainTable?.exists === true && Array.isArray(chainTable?.missingColumns) && chainTable.missingColumns.length === 0 && data?.backupStorageConfigured === true;
+    return res.status(ready ? 200 : 503).json({ success: ready, service: 'bmax-cloud-backup', durableStore: data?.databaseConnection || 'unknown', backupStorageConfigured: data?.backupStorageConfigured === true, backupTable, chainTable, requestId: data?.requestId || requestId });
   } catch (err: any) { return reportHostingerFailure('backup_readiness', err, res); }
+});
+
+// Durable baseline checkpoint + incremental event pages. The baseline itself is
+// the encrypted SQLite object in bmax_customer_backups; every later business
+// change is already persisted transactionally in bmax_cloud_sync_changes by
+// the canonical sync exchange. This API binds those two stores into one chain.
+router.post('/chain/checkpoint', async (req: Request, res: Response) => {
+  try {
+    const session = sessionDetails(req);
+    const backupId = String(req.body?.backupId || '').trim().toLowerCase();
+    const chainId = String(req.body?.chainId || '').trim().toLowerCase();
+    const baselineCursor = Math.max(0, Math.floor(Number(req.body?.baselineCursor) || 0));
+    const baselineSnapshotCursor = Math.max(0, Math.floor(Number(req.body?.baselineSnapshotCursor) || 0));
+    const baselineSha256 = String(req.body?.baselineSha256 || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{32}$/.test(backupId) || !/^[a-f0-9]{32}$/.test(chainId) || (baselineSha256 && !/^[a-f0-9]{64}$/.test(baselineSha256))) return res.status(400).json({success:false,error:'Invalid baseline checkpoint metadata.'});
+    const data = await callHostinger({action:'backup_chain_checkpoint',...session,backupId,chainId,baselineCursor,baselineSnapshotCursor,baselineSha256});
+    return res.status(201).json({success:true,data});
+  } catch (err:any) { return reportHostingerFailure('backup_chain_checkpoint',err,res); }
+});
+
+router.get('/chain/status', async (req: Request, res: Response) => {
+  try { const session=sessionDetails(req); const chainId=String(req.query.chainId||'').trim().toLowerCase();
+    const data=await callHostinger({action:'backup_chain_status',...session,chainId}); return res.json({success:true,data});
+  } catch(err:any) { return reportHostingerFailure('backup_chain_status',err,res); }
+});
+
+router.post('/chain/baseline', async (req: Request, res: Response) => {
+  try { const session=sessionDetails(req); const chainId=String(req.body?.chainId||'').trim().toLowerCase();
+    const cursor=Math.max(0,Math.floor(Number(req.body?.cursor)||0)); const limit=Math.max(1,Math.min(100,Math.floor(Number(req.body?.limit)||50)));
+    const data=await callHostinger({action:'backup_chain_baseline',...session,chainId,cursor,limit}); return res.json({success:true,data});
+  } catch(err:any) { return reportHostingerFailure('backup_chain_baseline',err,res); }
+});
+
+router.post('/chain/deltas', async (req: Request, res: Response) => {
+  try { const session=sessionDetails(req); const chainId=String(req.body?.chainId||'').trim().toLowerCase();
+    const cursor=Math.max(0,Math.floor(Number(req.body?.cursor)||0)); const limit=Math.max(1,Math.min(100,Math.floor(Number(req.body?.limit)||25)));
+    const data=await callHostinger({action:'backup_chain_deltas',...session,chainId,cursor,limit}); return res.json({success:true,data});
+  } catch(err:any) { return reportHostingerFailure('backup_chain_deltas',err,res); }
 });
 
 router.post('/upload', async (req: Request, res: Response) => {
@@ -127,7 +166,15 @@ router.post('/upload', async (req: Request, res: Response) => {
     const backupType = String(req.headers['x-bmax-cloud-sync'] || '') === '1' ? 'autosync' : 'manual';
     const deviceName = String(req.headers['x-bmax-device-name'] || 'BizzPro desktop').slice(0,120);
     const data = await callHostingerBackupStream(req, session, backupType, deviceName, requestId);
-    return res.status(201).json({ success:true, data });
+    // Link the encrypted SQLite baseline to a point-in-time authoritative cloud
+    // snapshot cursor. Subsequent sync events become the incremental delta tail.
+    let chainCheckpoint:any={success:false,code:'BASELINE_ID_MISSING',error:'Backup file was saved but no baseline ID was returned for checkpointing.'};
+    if (data?.id) {
+      const chainId=randomUUID().replace(/-/g,'').toLowerCase();
+      try { chainCheckpoint={success:true,...await callHostinger({action:'backup_chain_checkpoint',...session,backupId:String(data.id),chainId,baselineSha256:String(data.sha256||'')},randomUUID())}; }
+      catch(checkpointError:any) { console.error('[BizzPro Cloud Backup Chain] checkpoint failed after baseline upload',{backupId:String(data.id),code:String(checkpointError?.code||'CHECKPOINT_FAILED'),message:String(checkpointError?.message||'').slice(0,200)});chainCheckpoint={success:false,code:String(checkpointError?.code||'CHECKPOINT_FAILED'),error:String(checkpointError?.message||'Cloud checkpoint could not be saved.')}; }
+    }
+    return res.status(201).json({ success:true, data:{...data,chainCheckpoint} });
   } catch (err:any) { return reportHostingerFailure('backup_upload', err, res); }
 });
 

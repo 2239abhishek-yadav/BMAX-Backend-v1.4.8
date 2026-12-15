@@ -35,6 +35,7 @@ export function snapshotFirmDatabase(db:any, firmIdRaw:string, destinationRoot?:
     // is never modified and the exported snapshot is rejected if any FK remains.
     copy.pragma('foreign_keys = OFF');
     const firm=copy.prepare('SELECT id,name FROM firms WHERE id=?').get(firmId) as any;
+    const baselineVersion=copy.prepare("SELECT COALESCE(MAX(version),0) AS v FROM sync_changes WHERE firmId=?").get(firmId) as any;
     if(!firm) throw new Error('The selected company does not exist on this PC. Refresh the company list and try again.');
     const tables=(copy.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as any[]).map(x=>String(x.name));
     const columns=new Map<string,Set<string>>();
@@ -124,7 +125,7 @@ export function snapshotFirmDatabase(db:any, firmIdRaw:string, destinationRoot?:
       throw new Error('Company backup SHA-256 manifest could not be sealed.');
     }
     copy.close(); copy=null;
-    return {created:true,verified:true,path:snapshot.path,size:fs.statSync(snapshot.path).size,firmId,firmName:String(firm.name)};
+    return {created:true,verified:true,path:snapshot.path,size:fs.statSync(snapshot.path).size,firmId,firmName:String(firm.name),baselineVersion:Number(baselineVersion?.v||0)};
   } catch(error){
     if(copy) try{copy.close()}catch{}
     try{fs.rmSync(snapshot.path,{force:true})}catch{}
