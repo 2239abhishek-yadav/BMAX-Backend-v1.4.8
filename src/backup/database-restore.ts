@@ -177,10 +177,6 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
     }
     const importedRowCounts=new Map<string,number>();
     const expectedRowCounts=new Map<string,number>();
-    // Track exactly the rows written by this restore. A database-wide FK check
-    // can fail because of legacy/orphan rows belonging to another company;
-    // those rows must not block an otherwise isolated company restore.
-    const importedRowIds=new Map<string,Set<number>>();
     const tx=targetDb.transaction(()=>{
       targetDb.pragma('defer_foreign_keys = ON');
       if(targetTables.has('sync_runtime')) targetDb.prepare('UPDATE sync_runtime SET suppressTriggers=1 WHERE id=1').run();
@@ -235,11 +231,7 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
             if(!existing && row.email) existing=targetDb.prepare('SELECT id,email FROM users WHERE lower(email)=lower(?) LIMIT 1').get(String(row.email)) as any;
             if(existing?.id){userIdMap.set(String(row.id),String(existing.id));continue;}
             const userInsert=stmt.run(...names.map(name=>row[name]));
-            if(Number(userInsert.changes||0)>0){
-              importedRowCounts.set(table,(importedRowCounts.get(table)||0)+Number(userInsert.changes||0));
-              const rowid=Number(userInsert.lastInsertRowid||0);
-              if(rowid>0){ if(!importedRowIds.has(table)) importedRowIds.set(table,new Set<number>()); importedRowIds.get(table)!.add(rowid); }
-            }
+            if(Number(userInsert.changes||0)>0) importedRowCounts.set(table,(importedRowCounts.get(table)||0)+Number(userInsert.changes||0));
             const inserted=targetDb.prepare('SELECT id FROM users WHERE id=? LIMIT 1').get(String(row.id||'')) as any;
             const byEmail=!inserted&&row.email?targetDb.prepare('SELECT id FROM users WHERE lower(email)=lower(?) LIMIT 1').get(String(row.email)) as any:null;
             const actual=inserted||byEmail;
@@ -283,8 +275,6 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
           const insertResult=stmt.run(...names.map(name=>row[name]));
           if(Number(insertResult.changes||0)!==1) throw new Error(`Backup restore row verification failed in table ${table}.`);
           importedRowCounts.set(table,(importedRowCounts.get(table)||0)+1);
-          const insertedRowId=Number(insertResult.lastInsertRowid||0);
-          if(insertedRowId>0){ if(!importedRowIds.has(table)) importedRowIds.set(table,new Set<number>()); importedRowIds.get(table)!.add(insertedRowId); }
         }
         if(table!=='users' && (importedRowCounts.get(table)||0)!==rows.length) throw new Error(`Backup restore count mismatch in table ${table}: expected ${rows.length}, restored ${importedRowCounts.get(table)||0}.`);
       }
@@ -313,24 +303,8 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
         if(Number(missingNumbers?.c||0)>0) throw new Error('Backup restore validation failed: one or more invoice/document numbers are missing.');
       }
       if(targetTables.has('sync_runtime')) targetDb.prepare('UPDATE sync_runtime SET suppressTriggers=0 WHERE id=1').run();
-      const restoreFkIssues:any[]=[];
-      for(const table of included){
-        if(!targetTables.has(table)) continue;
-        const insertedIds=importedRowIds.get(table);
-        if(!insertedIds?.size) continue;
-        const safeTable=table.replace(/"/g,'""');
-        const violations=targetDb.pragma(`foreign_key_check("${safeTable}")`) as any[];
-        for(const issue of violations){
-          // rowid is NULL for WITHOUT ROWID tables. In that uncommon case we
-          // conservatively fail rather than claim an unverified restore.
-          if(issue.rowid==null || insertedIds.has(Number(issue.rowid))) restoreFkIssues.push(issue);
-        }
-      }
-      if(restoreFkIssues.length){
-        const first=restoreFkIssues[0];
-        const detail=`table=${String(first.table||'unknown')}, parent=${String(first.parent||'unknown')}, rowid=${first.rowid==null?'n/a':String(first.rowid)}, fk=${String(first.fkid??'unknown')}`;
-        throw new Error(`Company restore left ${restoreFkIssues.length} unresolved relationship(s) in restored rows (${detail}).`);
-      }
+      const fk=targetDb.pragma('foreign_key_check') as any[];
+      if(fk.length) throw new Error('Company restore left unresolved database relationships.');
       const verify=targetDb.prepare('SELECT id FROM firms WHERE id=?').get(targetFirmId) as any;
       if(!verify) throw new Error('Company restore verification failed.');
       const otherFirmIdsAfter=(targetDb.prepare('SELECT id FROM firms WHERE id<>? ORDER BY id').all(targetFirmId) as any[]).map((row:any)=>String(row.id));
