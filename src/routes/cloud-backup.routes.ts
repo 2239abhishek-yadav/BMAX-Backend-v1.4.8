@@ -113,8 +113,12 @@ router.get('/health', async (_req: Request, res: Response) => {
     const data = await callHostinger({ action: 'diagnostics' }, requestId);
     const backupTable = data?.tables?.bmax_customer_backups;
     const chainTable = data?.tables?.bmax_cloud_backup_checkpoints;
-    const ready = data?.databaseConnection === 'ok' && backupTable?.exists === true && Array.isArray(backupTable?.missingColumns) && backupTable.missingColumns.length === 0 && chainTable?.exists === true && Array.isArray(chainTable?.missingColumns) && chainTable.missingColumns.length === 0 && data?.backupStorageConfigured === true;
-    return res.status(ready ? 200 : 503).json({ success: ready, service: 'bmax-cloud-backup', durableStore: data?.databaseConnection || 'unknown', backupStorageConfigured: data?.backupStorageConfigured === true, backupTable, chainTable, requestId: data?.requestId || requestId });
+    const storageProbe = data?.backupStorageProbe;
+    const storageProbeReady = storageProbe?.writeReadVerified === true && storageProbe?.cleanupVerified === true && storageProbe?.outsideDocumentRoot === true && storageProbe?.encryptionKeyConfigured === true;
+    const phpRuntime = data?.phpRuntime;
+    const runtimeReady = phpRuntime?.pdoMysqlLoaded === true && phpRuntime?.opensslLoaded === true;
+    const ready = runtimeReady && data?.databaseConnection === 'ok' && data?.schemaReady === true && backupTable?.exists === true && Array.isArray(backupTable?.missingColumns) && backupTable.missingColumns.length === 0 && chainTable?.exists === true && Array.isArray(chainTable?.missingColumns) && chainTable.missingColumns.length === 0 && data?.backupStorageConfigured === true && storageProbeReady;
+    return res.status(ready ? 200 : 503).json({ success: ready, service: 'bmax-cloud-backup', durableStore: data?.databaseConnection || 'unknown', schemaReady: data?.schemaReady === true, backupStorageConfigured: data?.backupStorageConfigured === true, backupStorageProbe: storageProbe || null, phpRuntime: phpRuntime || null, backupTable, chainTable, requestId: data?.requestId || requestId });
   } catch (err: any) { return reportHostingerFailure('backup_readiness', err, res); }
 });
 
@@ -166,6 +170,12 @@ router.post('/upload', async (req: Request, res: Response) => {
     const backupType = String(req.headers['x-bmax-cloud-sync'] || '') === '1' ? 'autosync' : 'manual';
     const deviceName = String(req.headers['x-bmax-device-name'] || 'BizzPro desktop').slice(0,120);
     const data = await callHostingerBackupStream(req, session, backupType, deviceName, requestId);
+    // A JSON success from PHP is insufficient. Do not tell the desktop the upload
+    // succeeded unless the physical encrypted file was read back and verified.
+    if (data?.fileAvailable !== true || data?.integrityVerified !== true || Number(data?.sizeBytes) <= 0 || Number(data?.storedBytes) <= 0 || !/^[a-f0-9]{64}$/.test(String(data?.sha256 || '')) || !/^[a-f0-9]{32}$/.test(String(data?.id || ''))) {
+      const e:any = new Error('Hostinger did not confirm a physically stored, readable, SHA-256 verified backup file.');
+      e.status = 502; e.code = 'BMAX_BACKUP_PHYSICAL_VERIFICATION_FAILED'; e.requestId = requestId; throw e;
+    }
     // Link the encrypted SQLite baseline to a point-in-time authoritative cloud
     // snapshot cursor. Subsequent sync events become the incremental delta tail.
     let chainCheckpoint:any={success:false,code:'BASELINE_ID_MISSING',error:'Backup file was saved but no baseline ID was returned for checkpointing.'};

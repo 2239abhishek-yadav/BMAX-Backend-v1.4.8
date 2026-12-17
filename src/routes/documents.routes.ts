@@ -41,6 +41,46 @@ function atomicDocumentCreate(handler: (req: Request, res: Response) => void) {
   };
 }
 
+
+/**
+ * Preflight SQLite foreign keys for dynamic-schema document writes.
+ * Returns a safe, user-actionable error instead of allowing SQLite to fail
+ * later with an opaque SQLITE_CONSTRAINT_FOREIGNKEY.
+ */
+function findDocumentForeignKeyIssue(tableName: 'documents' | 'document_items', values: Record<string, any>): string | null {
+  const quote = (value: string) => `"${String(value).replace(/"/g, '""')}"`;
+  const foreignKeys: any[] = db.prepare(`PRAGMA foreign_key_list(${quote(tableName)})`).all() as any[];
+  const grouped = new Map<number, any[]>();
+  for (const fk of foreignKeys) {
+    const group = grouped.get(Number(fk.id)) || [];
+    group.push(fk);
+    grouped.set(Number(fk.id), group);
+  }
+  for (const group of grouped.values()) {
+    const ordered = group.sort((a,b)=>Number(a.seq)-Number(b.seq));
+    const pairs = ordered.map(fk => ({
+      child: String(fk.from || ''),
+      parent: String(fk.to || ''),
+      table: String(fk.table || '')
+    }));
+    if (!pairs.length || pairs.some(p=>!p.child || !p.table)) continue;
+    const supplied = pairs.map(p=>values[p.child]);
+    // SQLite treats NULL as "no relationship"; empty strings are not NULL.
+    if (supplied.every(v=>v===null || v===undefined || v==='')) continue;
+    if (supplied.some(v=>v===null || v===undefined || v==='')) {
+      return `${tableName}.${pairs.find((p,i)=>supplied[i]===null||supplied[i]===undefined||supplied[i]==='' )?.child || pairs[0].child} has an incomplete linked reference.`;
+    }
+    const parentColumns = pairs.map(p=>p.parent || p.child);
+    const where = parentColumns.map(c=>`${quote(c)}=?`).join(' AND ');
+    const exists = db.prepare(`SELECT 1 AS ok FROM ${quote(pairs[0].table)} WHERE ${where} LIMIT 1`).get(...supplied);
+    if (!exists) {
+      const labels = pairs.map(p=>`${tableName}.${p.child} → ${p.table}.${p.parent || p.child}`);
+      return `Invalid linked record (${labels.join(', ')}). Refresh the selected party/item/batch/store and try again.`;
+    }
+  }
+  return null;
+}
+
 const DUE_DATE_DOCUMENT_TYPES = ['sale_invoice','purchase_invoice','sale_order','purchase_order','delivery_challan','purchase_return','sale_return'];
 const VALID_GST_SLABS = [0, 3, 5, 12, 18, 28, 40]; // 12/28 remain accepted for historical document compatibility
 
@@ -905,6 +945,8 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
     );
     const documentColumns = Object.keys(documentValues).filter(k => actualDocumentColumns.has(k));
     const documentPlaceholders = documentColumns.map(() => '?').join(', ');
+    const documentFkIssue = findDocumentForeignKeyIssue('documents', documentValues);
+    if (documentFkIssue) return res.status(400).json({ error: `Bill cannot be saved: ${documentFkIssue}`, code: 'DOCUMENT_FOREIGN_KEY_INVALID' });
     db.prepare(`INSERT INTO documents (${documentColumns.join(', ')}) VALUES (${documentPlaceholders})`)
       .run(...documentColumns.map(k => documentValues[k]));
 
@@ -939,6 +981,8 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
         };
         const itemColumns = Object.keys(itemValues).filter(k => actualItemColumns.has(k));
         const itemPlaceholders = itemColumns.map(() => '?').join(', ');
+        const itemFkIssue = findDocumentForeignKeyIssue('document_items', itemValues);
+        if (itemFkIssue) return res.status(400).json({ error: `Bill item "${String(item.name || 'Item')}" cannot be saved: ${itemFkIssue}`, code: 'DOCUMENT_ITEM_FOREIGN_KEY_INVALID' });
         db.prepare(`INSERT INTO document_items (${itemColumns.join(', ')}) VALUES (${itemPlaceholders})`)
           .run(...itemColumns.map(k => itemValues[k]));
 
