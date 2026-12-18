@@ -56,7 +56,7 @@ function restoreFirmImageAssets(source:any, sourceFirmId:string, targetFirmId:st
   const exists=source.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bmax_backup_assets'").get();
   if(!exists) return {restored:0,bytes:0,pathMap:new Map<string,string>(),createdFiles:[] as string[]};
   const uploadRoot=process.env.UPLOADS_DIR || path.join(process.env.DB_PATH || path.join(process.cwd(),'data'),'uploads');
-  const rows=source.prepare('SELECT relativePath,content FROM bmax_backup_assets WHERE firmId=?').all(sourceFirmId) as any[];
+  const rows=source.prepare('SELECT relativePath,content,sha256 FROM bmax_backup_assets WHERE firmId=?').all(sourceFirmId) as any[];
   const root=path.resolve(uploadRoot); const pathMap=new Map<string,string>(); const createdFiles:string[]=[];
   let restored=0,bytes=0;
   for(const row of rows){
@@ -64,6 +64,8 @@ function restoreFirmImageAssets(source:any, sourceFirmId:string, targetFirmId:st
     if(!/^items\/[A-Za-z0-9._-]+$/.test(relative)) throw new Error('Backup contains an unsafe image path. Restore was stopped.');
     const content=Buffer.from(row.content||[]);
     if(!content.length || content.length>5*1024*1024) throw new Error('Backup contains an invalid or oversized item image.');
+    const expectedHash=String(row.sha256||'').trim().toLowerCase();
+    if(expectedHash && crypto.createHash('sha256').update(content).digest('hex')!==expectedHash) throw new Error('Backup item image failed SHA-256 verification. Restore was stopped.');
     const ext=path.extname(relative).toLowerCase();
     const safeFirm=targetFirmId.replace(/[^A-Za-z0-9_-]/g,'').slice(0,20)||'firm';
     const fileName=`${safeFirm}-${crypto.createHash('sha256').update(content).digest('hex').slice(0,24)}${ext}`;
@@ -272,7 +274,18 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
           }
           const pk=(source.prepare(`PRAGMA table_info(\`${table.replace(/`/g,'``')}\`)`).all() as any[]).filter(c=>Number(c.pk)>0);
           if(pk.length===1 && rowIdMaps.get(table)?.has(String(row[pk[0].name]??''))) row[pk[0].name]=rowIdMaps.get(table)!.get(String(row[pk[0].name]));
-          const insertResult=stmt.run(...names.map(name=>row[name]));
+          let insertResult:any;
+          try {
+            insertResult=stmt.run(...names.map(name=>row[name]));
+          } catch (error:any) {
+            const message=String(error?.message||'');
+            if (/FOREIGN KEY constraint failed|SQLITE_CONSTRAINT_FOREIGNKEY/i.test(message)) {
+              const keyColumns=pk.map((column:any)=>String(column.name));
+              const keyLabel=keyColumns.length ? keyColumns.map((column:string)=>`${column}=${String(row[column]??'NULL')}`).join(', ') : 'primary key unavailable';
+              throw new Error(`Cloud backup restore stopped at table ${table} (${keyLabel}): a referenced parent row is missing or its ID could not be mapped. No restore changes were committed. Original SQLite error: ${message}`);
+            }
+            throw error;
+          }
           if(Number(insertResult.changes||0)!==1) throw new Error(`Backup restore row verification failed in table ${table}.`);
           importedRowCounts.set(table,(importedRowCounts.get(table)||0)+1);
         }
@@ -304,7 +317,14 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
       }
       if(targetTables.has('sync_runtime')) targetDb.prepare('UPDATE sync_runtime SET suppressTriggers=0 WHERE id=1').run();
       const fk=targetDb.pragma('foreign_key_check') as any[];
-      if(fk.length) throw new Error('Company restore left unresolved database relationships.');
+      if(fk.length) {
+        const first=fk[0]||{};
+        const table=String(first.table||'unknown');
+        const parent=String(first.parent||'unknown');
+        const rowid=first.rowid===null||first.rowid===undefined?'unknown':String(first.rowid);
+        const fkIndex=first.fkid===null||first.fkid===undefined?'unknown':String(first.fkid);
+        throw new Error(`Company restore relationship check failed: table ${table}, row ${rowid}, missing parent ${parent}, foreign-key index ${fkIndex}. Restore was rolled back; other companies and the original backup remain unchanged.`);
+      }
       const verify=targetDb.prepare('SELECT id FROM firms WHERE id=?').get(targetFirmId) as any;
       if(!verify) throw new Error('Company restore verification failed.');
       const otherFirmIdsAfter=(targetDb.prepare('SELECT id FROM firms WHERE id<>? ORDER BY id').all(targetFirmId) as any[]).map((row:any)=>String(row.id));
