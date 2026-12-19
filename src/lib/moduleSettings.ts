@@ -111,12 +111,18 @@ const FEATURE_DEFAULTS: ModuleSettings = {
 
 
 export function setNegativeStockAllowed(firmId: string, value: boolean): boolean {
+  const normalizedFirmId = String(firmId || '').trim();
+  if (!normalizedFirmId || !db.prepare('SELECT 1 AS ok FROM firms WHERE id=?').get(normalizedFirmId)) {
+    throw new Error('Selected company is not available; refresh the company before changing Negative Stock settings.');
+  }
   const now = new Date().toISOString();
   const normalized = value ? 'true' : 'false';
-  // Canonicalize every legacy copy so the setting used by billing is deterministic.
-  db.prepare("DELETE FROM firm_settings WHERE firmId=? AND settingKey='allowNegativeStock'").run(firmId);
-  db.prepare("INSERT INTO firm_settings (id, firmId, settingType, settingKey, settingValue, updatedAt) VALUES (?, ?, 'inventory_global', 'allowNegativeStock', ?, ?)")
-    .run(uuidv4(), firmId, normalized, now);
+  // Replace legacy copies atomically. Never leave the setting deleted if the insert fails.
+  db.transaction(() => {
+    db.prepare("DELETE FROM firm_settings WHERE firmId=? AND settingKey='allowNegativeStock'").run(normalizedFirmId);
+    db.prepare("INSERT INTO firm_settings (id, firmId, settingType, settingKey, settingValue, updatedAt) VALUES (?, ?, 'inventory_global', 'allowNegativeStock', ?, ?)")
+      .run(uuidv4(), normalizedFirmId, normalized, now);
+  })();
   return value;
 }
 

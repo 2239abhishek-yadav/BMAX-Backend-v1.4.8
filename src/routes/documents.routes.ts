@@ -47,7 +47,36 @@ function atomicDocumentCreate(handler: (req: Request, res: Response) => void) {
  * Returns a safe, user-actionable error instead of allowing SQLite to fail
  * later with an opaque SQLITE_CONSTRAINT_FOREIGNKEY.
  */
-function findDocumentForeignKeyIssue(tableName: 'documents' | 'document_items', values: Record<string, any>): string | null {
+// SQLite treats only NULL as an absent optional foreign-key value. Empty strings
+// are real values and can pass a loose UI/preflight check before failing at INSERT.
+// Normalize blank optional FK fields to NULL before both validation and persistence.
+function normalizeEmptyForeignKeyValues(tableName: string, values: Record<string, any>): Record<string, any> {
+  const quote = (value: string) => `"${String(value).replace(/"/g, '""')}"`;
+  const foreignKeys: any[] = db.prepare(`PRAGMA foreign_key_list(${quote(tableName)})`).all() as any[];
+  const grouped = new Map<number, any[]>();
+  for (const fk of foreignKeys) {
+    const group = grouped.get(Number(fk.id)) || [];
+    group.push(fk);
+    grouped.set(Number(fk.id), group);
+  }
+  for (const group of grouped.values()) {
+    const ordered = group.sort((a,b)=>Number(a.seq)-Number(b.seq));
+    const children = ordered.map(fk=>String(fk.from||'')).filter(Boolean);
+    if (!children.length) continue;
+    const supplied = children.map(child=>values[child]);
+    const isBlank = (value:any) => value === null || value === undefined || (typeof value === 'string' && value.trim() === '');
+    // Empty strings are not NULL in SQLite. Normalize every blank component,
+    // including partially supplied composite foreign keys, to NULL. SQLite's
+    // MATCH SIMPLE semantics treat a composite reference with any NULL component
+    // as absent; leaving '' here would cause a late SQLITE_CONSTRAINT_FOREIGNKEY.
+    for (const child of children) {
+      if (isBlank(values[child])) values[child] = null;
+    }
+  }
+  return values;
+}
+
+function findDocumentForeignKeyIssue(tableName: string, values: Record<string, any>): string | null {
   const quote = (value: string) => `"${String(value).replace(/"/g, '""')}"`;
   const foreignKeys: any[] = db.prepare(`PRAGMA foreign_key_list(${quote(tableName)})`).all() as any[];
   const grouped = new Map<number, any[]>();
@@ -65,11 +94,9 @@ function findDocumentForeignKeyIssue(tableName: 'documents' | 'document_items', 
     }));
     if (!pairs.length || pairs.some(p=>!p.child || !p.table)) continue;
     const supplied = pairs.map(p=>values[p.child]);
-    // SQLite treats NULL as "no relationship"; empty strings are not NULL.
-    if (supplied.every(v=>v===null || v===undefined || v==='')) continue;
-    if (supplied.some(v=>v===null || v===undefined || v==='')) {
-      return `${tableName}.${pairs.find((p,i)=>supplied[i]===null||supplied[i]===undefined||supplied[i]==='' )?.child || pairs[0].child} has an incomplete linked reference.`;
-    }
+    // SQLite skips a FK relationship only for SQL NULL. Empty strings are
+    // invalid values and must be caught rather than mistaken for a missing link.
+    if (supplied.some(v=>v===null || v===undefined)) continue;
     const parentColumns = pairs.map(p=>p.parent || p.child);
     const where = parentColumns.map(c=>`${quote(c)}=?`).join(' AND ');
     const exists = db.prepare(`SELECT 1 AS ok FROM ${quote(pairs[0].table)} WHERE ${where} LIMIT 1`).get(...supplied);
@@ -79,6 +106,34 @@ function findDocumentForeignKeyIssue(tableName: 'documents' | 'document_items', 
     }
   }
   return null;
+}
+
+// Every row created during invoice posting is validated against the live SQLite
+// schema, not only documents/document_items. Existing customer databases can
+// carry additional FK constraints added by earlier schema versions. The insert
+// wrapper records the exact table/stage if a trigger or late constraint fails.
+function insertValidatedDocumentRow(tableName: string, values: Record<string, any>, stage: string) {
+  const quote = (value: string) => `"${String(value).replace(/"/g, '""')}"`;
+  const columns = new Set((db.prepare(`PRAGMA table_info(${quote(tableName)})`).all() as any[]).map(c => String(c.name)));
+  normalizeEmptyForeignKeyValues(tableName, values);
+  const issue = findDocumentForeignKeyIssue(tableName, values);
+  if (issue) {
+    const error:any = new Error(`${tableName}: ${issue}`);
+    error.code = 'BIZZPRO_INVALID_FOREIGN_KEY_REFERENCE';
+    error.bizzproStage = stage;
+    error.bizzproTable = tableName;
+    throw error;
+  }
+  const writable = Object.keys(values).filter(key => columns.has(key));
+  if (!writable.length) throw new Error(`No compatible columns available for ${tableName}`);
+  const sql = `INSERT INTO ${quote(tableName)} (${writable.map(quote).join(', ')}) VALUES (${writable.map(()=>'?').join(', ')})`;
+  try {
+    return db.prepare(sql).run(...writable.map(key => values[key]));
+  } catch (error:any) {
+    error.bizzproStage = error.bizzproStage || stage;
+    error.bizzproTable = error.bizzproTable || tableName;
+    throw error;
+  }
 }
 
 const DUE_DATE_DOCUMENT_TYPES = ['sale_invoice','purchase_invoice','sale_order','purchase_order','delivery_challan','purchase_return','sale_return'];
@@ -96,7 +151,14 @@ const allowsBatchDetails = (documentType:string) => BATCH_DETAIL_DOCUMENT_TYPES.
 const AUDIT_FIELDS = ['documentDate','entryDate','documentTime','partyName','partyId','partyType','transactionType','status','subtotal','discountAmount','discountPercentage','taxAmount','shippingCharges','packagingCharges','adjustment','roundOff','total','paidAmount','balanceAmount','paymentType','bankId','poNumber','poDate','description','dueDate','ewaybillNo','vehicleNumber','transportName','deliveryDate'];
 function auditSnapshot(doc:any,items:any[]=[]){const s:any={}; for(const k of AUDIT_FIELDS)s[k]=doc?.[k]??null; s.items=(items||[]).map((x:any)=>({id:x.id,itemId:x.itemId,name:x.name,quantity:x.quantity,price:x.price,discount:x.discount,discountPercentage:x.discountPercentage,discountAmount:x.discountAmount,taxRate:x.taxRate,amount:x.amount,batchNumber:x.batchNumber||null})); return s;}
 function auditDiff(a:any,b:any){const c:any={}; for(const k of AUDIT_FIELDS)if(String(a?.[k]??'')!==String(b?.[k]??''))c[k]={old:a?.[k]??null,new:b?.[k]??null}; const rates=(s:any)=>(s?.items||[]).map((x:any)=>`${x.name||x.itemId||'Item'}: ${Number(x.price||0).toFixed(2)}`).join(' | '); if(rates(a)!==rates(b))c['Item Rates']={old:rates(a)||'—',new:rates(b)||'—'}; const qty=(s:any)=>(s?.items||[]).map((x:any)=>`${x.name||x.itemId||'Item'}: ${Number(x.quantity||0)}`).join(' | '); if(qty(a)!==qty(b))c['Item Quantities']={old:qty(a)||'—',new:qty(b)||'—'}; return c;}
-function writeDocumentAudit(documentId:string,firmId:string,action:string,oldDoc:any,oldItems:any[],newDoc:any,newItems:any[],req:any,note?:string){const changes=action==='MODIFIED'?auditDiff(auditSnapshot(oldDoc,oldItems),auditSnapshot(newDoc,newItems)):action==='CREATED'?{documentNumber:{old:null,new:newDoc?.documentNumber||null},total:{old:null,new:newDoc?.total??0}}:{documentNumber:{old:oldDoc?.documentNumber||null,new:null},total:{old:oldDoc?.total??0,new:null}}; db.prepare(`INSERT INTO document_audit_logs (id,firmId,documentId,action,changesJson,note,actorId,actorName,createdAt) VALUES (?,?,?,?,?,?,?,?,?)`).run(uuidv4(),firmId,documentId,action,JSON.stringify(changes),note||null,req?.body?.userId||req?.user?.id||null,req?.body?.userName||req?.user?.name||'System',new Date().toISOString());}
+function writeDocumentAudit(documentId:string,firmId:string,action:string,oldDoc:any,oldItems:any[],newDoc:any,newItems:any[],req:any,note?:string){
+  const changes=action==='MODIFIED'?auditDiff(auditSnapshot(oldDoc,oldItems),auditSnapshot(newDoc,newItems)):action==='CREATED'?{documentNumber:{old:null,new:newDoc?.documentNumber||null},total:{old:null,new:newDoc?.total??0}}:{documentNumber:{old:oldDoc?.documentNumber||null,new:null},total:{old:oldDoc?.total??0,new:null}};
+  const requestedActorId=String(req?.body?.userId||req?.user?.id||'').trim()||null;
+  // Audit identity is supplementary. A removed/stale local user must not prevent
+  // the business invoice from being saved; retain actorName and store NULL ID.
+  const actorId=requestedActorId && db.prepare('SELECT 1 AS ok FROM users WHERE id=?').get(requestedActorId) ? requestedActorId : null;
+  insertValidatedDocumentRow('document_audit_logs',{id:uuidv4(),firmId,documentId,action,changesJson:JSON.stringify(changes),note:note||null,actorId,actorName:req?.body?.userName||req?.user?.name||'System',createdAt:new Date().toISOString()},'document-audit');
+}
 
 // Move a document to Recycle Bin only after all active payment entries allocated
 // to it have been removed. This preserves the user's payment-first deletion hierarchy.
@@ -316,7 +378,7 @@ function applyStoreStock(firmId: string, itemId: string, godownId: string | null
   const next = Number(row?.quantity || 0) + Number(delta);
   if (delta < 0 && !allowNegative && next < -0.0001) throw new Error(`Insufficient stock for ${itemName} in selected store. Available: ${Number(row?.quantity || 0)}, Required: ${Math.abs(delta)}`);
   if (row) db.prepare('UPDATE inventory_stock SET quantity=?,updatedAt=? WHERE id=?').run(next,now,row.id);
-  else db.prepare('INSERT INTO inventory_stock(id,firmId,itemId,godownId,quantity,updatedAt) VALUES(?,?,?,?,?,?)').run(uuidv4(),firmId,itemId,godownId,next,now);
+  else insertValidatedDocumentRow('inventory_stock',{id:uuidv4(),firmId,itemId,godownId,quantity:next,updatedAt:now},'insert-inventory-stock');
 }
 
 /**
@@ -566,6 +628,8 @@ router.get('/:id', (req: Request, res: Response) => {
 
 // POST create document (invoice, order, etc)
 router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
+  let documentCreateStage = 'request-validation';
+  let documentCreateTable = 'request';
   try {
     const now = new Date().toISOString();
     const id = uuidv4();
@@ -589,15 +653,18 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       items = [],
       counterSaleIds = []
     } = req.body;
-    // firmId must be initialized from the request body before the canonical
-    // negative-stock policy is synchronized.
-    syncNegativeStockFromRequest(String(firmId || ''), req.body?.allowNegativeStock);
     const linkedCounterSaleIds: string[] = Array.isArray(counterSaleIds) ? counterSaleIds.map((x:any)=>String(x)).filter(Boolean) : [];
     const fromCounterSale = String(documentType) === 'sale_invoice' && linkedCounterSaleIds.length > 0;
 
     if (!firmId || !documentType) {
       return res.status(400).json({ error: 'firmId and documentType are required' });
     }
+    // Validate the active company before writing firm-scoped settings. A stale or
+    // mismatched UI firmId must produce a controlled 400, not a SQLite FK failure.
+    documentCreateStage = 'validate-firm-party-and-settings';
+    const activeFirm = db.prepare('SELECT id FROM firms WHERE id=?').get(String(firmId));
+    if (!activeFirm) return res.status(400).json({ error: 'Selected company is no longer available. Refresh the company and try again.', code: 'INVALID_FIRM_REFERENCE' });
+    syncNegativeStockFromRequest(String(firmId), req.body?.allowNegativeStock);
     const lockScope=documentLockScope(String(documentType));
     if(lockScope){const locked=findTransactionLock(String(firmId),String(documentDate||new Date().toISOString().slice(0,10)).slice(0,10),lockScope);if(locked)return res.status(423).json({error:`Transactions dated on or before ${locked.lockDate} are locked for ${lockScope.toLowerCase()} entries.${locked.note?` Note: ${locked.note}`:''}`});}
     const phoneCheck = validateMobile(phone);
@@ -623,6 +690,14 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       const partyExists = db.prepare('SELECT id FROM parties WHERE id=? AND firmId=?').get(normalizedPartyId, firmId);
       if (!partyExists) return res.status(400).json({ error: 'Selected party is not valid for this company' });
     }
+    const requestedGodownId=String(rawGodownId||'').trim();
+    if(requestedGodownId && !db.prepare('SELECT id FROM godowns WHERE id=? AND firmId=? AND COALESCE(isActive,1)=1').get(requestedGodownId,firmId))
+      return res.status(400).json({error:'Selected Store/Godown is not available in this company. Refresh the store list and try again.',code:'INVALID_GODOWN_REFERENCE'});
+    const requestedGstRegistrationId=String(gstRegistrationId||'').trim();
+    if(requestedGstRegistrationId && !db.prepare('SELECT id FROM gst_registrations WHERE id=? AND firmId=?').get(requestedGstRegistrationId,firmId))
+      return res.status(400).json({error:'Selected GST registration is not available in this company. Refresh GST settings and try again.',code:'INVALID_GST_REGISTRATION_REFERENCE'});
+    if(referenceDocumentId && !db.prepare('SELECT id FROM documents WHERE id=? AND firmId=?').get(String(referenceDocumentId),firmId))
+      return res.status(400).json({error:'Linked source document is not available in this company. Re-select the source document.',code:'INVALID_SOURCE_DOCUMENT_REFERENCE'});
     for (const line of (Array.isArray(items) ? items : [])) {
       if (!line?.itemId) continue;
       const itemForPrecision:any = db.prepare('SELECT name,decimalEnabled FROM items WHERE id=? AND firmId=? AND isActive=1').get(line.itemId, firmId);
@@ -915,7 +990,7 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
           if(gid){
             const sr:any=db.prepare('SELECT id,quantity FROM inventory_stock WHERE firmId=? AND itemId=? AND godownId=? LIMIT 1').get(firmId,it.itemId,gid);
             if(sr) db.prepare('UPDATE inventory_stock SET quantity=?,updatedAt=? WHERE id=?').run(Number(sr.quantity||0)+qty,nowRestore,sr.id);
-            else db.prepare('INSERT INTO inventory_stock(id,firmId,itemId,godownId,quantity,updatedAt) VALUES(?,?,?,?,?,?)').run(uuidv4(),firmId,it.itemId,gid,qty,nowRestore);
+            else insertValidatedDocumentRow('inventory_stock',{id:uuidv4(),firmId,itemId:it.itemId,godownId:gid,quantity:qty,updatedAt:nowRestore},'restore-counter-sale-stock');
           }
         }
       }
@@ -940,24 +1015,38 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       aiSourceFileName, aiSourceFilePath, aiImportedAt, ewaybillNo, vehicleNumber,
       transportName, deliveryDate, extraChargesJson, gstPriceMode: ['inclusive','exclusive'].includes(String(gstPriceMode)) ? String(gstPriceMode) : 'exclusive', createdAt: now, updatedAt: now
     };
-    const actualDocumentColumns = new Set(
-      (db.prepare('PRAGMA table_info(documents)').all() as any[]).map(c => c.name)
-    );
-    const documentColumns = Object.keys(documentValues).filter(k => actualDocumentColumns.has(k));
-    const documentPlaceholders = documentColumns.map(() => '?').join(', ');
-    const documentFkIssue = findDocumentForeignKeyIssue('documents', documentValues);
-    if (documentFkIssue) return res.status(400).json({ error: `Bill cannot be saved: ${documentFkIssue}`, code: 'DOCUMENT_FOREIGN_KEY_INVALID' });
-    db.prepare(`INSERT INTO documents (${documentColumns.join(', ')}) VALUES (${documentPlaceholders})`)
-      .run(...documentColumns.map(k => documentValues[k]));
+    documentCreateStage = 'insert-document';
+    documentCreateTable = 'documents';
+    try {
+      insertValidatedDocumentRow('documents', documentValues, documentCreateStage);
+    } catch (writeError:any) {
+      if (String(writeError?.code||'') === 'BIZZPRO_INVALID_FOREIGN_KEY_REFERENCE') {
+        return res.status(400).json({ error: `Bill cannot be saved: ${String(writeError.message||'Invalid linked record')}`, code: 'DOCUMENT_FOREIGN_KEY_INVALID', failureStage:documentCreateStage, failureTable:'documents' });
+      }
+      writeError.bizzproStage = writeError.bizzproStage || documentCreateStage;
+      writeError.bizzproTable = writeError.bizzproTable || documentCreateTable;
+      throw writeError;
+    }
 
     // Insert items
     if (items.length > 0) {
-      const actualItemColumns = new Set(
-        (db.prepare('PRAGMA table_info(document_items)').all() as any[]).map(c => c.name)
-      );
-
       for (const item of items) {
+        documentCreateStage = 'validate-line-references';
+        documentCreateTable = 'document_items';
         const dbItem = item.itemId ? db.prepare('SELECT unitId,secondaryUnitId,conversionFactor,type,gstTaxCategory,gstSupplyTreatment FROM items WHERE id=? AND firmId=?').get(item.itemId,firmId) as any : null;
+        const isServiceLine=String(dbItem?.type||'PRODUCT').toUpperCase()==='SERVICE';
+        const inputBatchId=String(item.batchId||'').trim();
+        const inputBatchNumber=String(item.batchNumber||'').trim();
+        let canonicalBatch:any=null;
+        if(item.itemId && !isServiceLine && (inputBatchId || inputBatchNumber)) {
+          if(inputBatchId) canonicalBatch=db.prepare('SELECT id,batchNumber FROM inventory_batches WHERE id=? AND firmId=? AND itemId=?').get(inputBatchId,firmId,item.itemId) as any;
+          if(!canonicalBatch && inputBatchNumber) canonicalBatch=db.prepare('SELECT id,batchNumber FROM inventory_batches WHERE firmId=? AND itemId=? AND batchNumber=?').get(firmId,item.itemId,inputBatchNumber) as any;
+          if(inputBatchId && !canonicalBatch) return res.status(400).json({error:`Selected batch ${inputBatchNumber || inputBatchId} is no longer linked to ${item.name || 'this item'} in the active company. Re-select the batch and save again.`,code:'INVALID_BATCH_REFERENCE'});
+          if(canonicalBatch){item.batchId=canonicalBatch.id;item.batchNumber=canonicalBatch.batchNumber||inputBatchNumber;}
+        }
+        const lineGodownId=String(item.godownId||rawGodownId||'').trim();
+        if(lineGodownId && !db.prepare('SELECT id FROM godowns WHERE id=? AND firmId=? AND COALESCE(isActive,1)=1').get(lineGodownId,firmId))
+          return res.status(400).json({error:`Selected Store/Godown is not available for ${item.name || 'this item'}. Re-select the store and save again.`,code:'INVALID_LINE_GODOWN_REFERENCE'});
         const { baseQuantity, isSecondaryUnit, unitId: resolvedUnitId } = resolveLineUnit(firmId, documentType, dbItem, item);
 
         const itemValues: Record<string, any> = {
@@ -979,12 +1068,16 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
           mrp: item.mrp || 0, sellingRate: item.sellingRate || 0, markup: item.markup || 0,
           createdAt: now, updatedAt: now
         };
-        const itemColumns = Object.keys(itemValues).filter(k => actualItemColumns.has(k));
-        const itemPlaceholders = itemColumns.map(() => '?').join(', ');
-        const itemFkIssue = findDocumentForeignKeyIssue('document_items', itemValues);
-        if (itemFkIssue) return res.status(400).json({ error: `Bill item "${String(item.name || 'Item')}" cannot be saved: ${itemFkIssue}`, code: 'DOCUMENT_ITEM_FOREIGN_KEY_INVALID' });
-        db.prepare(`INSERT INTO document_items (${itemColumns.join(', ')}) VALUES (${itemPlaceholders})`)
-          .run(...itemColumns.map(k => itemValues[k]));
+        documentCreateStage = 'insert-document-item';
+        documentCreateTable = 'document_items';
+        try {
+          insertValidatedDocumentRow('document_items', itemValues, documentCreateStage);
+        } catch (writeError:any) {
+          if (String(writeError?.code||'') === 'BIZZPRO_INVALID_FOREIGN_KEY_REFERENCE') {
+            return res.status(400).json({ error: `Bill item "${String(item.name || 'Item')}" cannot be saved: ${String(writeError.message||'Invalid linked record')}`, code: 'DOCUMENT_ITEM_FOREIGN_KEY_INVALID', failureStage:documentCreateStage, failureTable:'document_items' });
+          }
+          throw writeError;
+        }
 
         // Enforce firm-wide negative-stock policy before applying any stock decrease.
         if (item.itemId && !isServiceItem(firmId,item.itemId)) {
@@ -998,6 +1091,7 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
           }
         }
 
+        documentCreateStage='update-batch-stock';documentCreateTable='inventory_batches';
         // Batch-aware stock: purchase adds to the selected batch; sale deducts from it.
         // Zero-stock batches are retained for history and disappear only from active selectors.
         if (item.itemId && !isServiceItem(firmId,item.itemId)) {
@@ -1045,12 +1139,12 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
               }
             } else if (isPurchaseBatch && delta > 0) {
               const ex=lineExpiry(item);
-              db.prepare(`INSERT INTO inventory_batches(id,firmId,itemId,batchNumber,barcode,expiryDate,expiryMonth,expiryYear,mfgDate,packing,purchaseRate,mrp,sellingRate,markup,quantity,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-                .run(uuidv4(),firmId,item.itemId,batchNo,String(item.batchBarcode||'').trim()||null,null,ex.month,ex.year,item.mfgDate||null,item.packing||null,Number(item.price)||0,Number(item.mrp)||0,Number(item.sellingRate)||0,Number(item.markup)||0,delta,now,now);
+              insertValidatedDocumentRow('inventory_batches',{id:uuidv4(),firmId,itemId:item.itemId,batchNumber:batchNo,barcode:String(item.batchBarcode||'').trim()||null,expiryDate:null,expiryMonth:ex.month,expiryYear:ex.year,mfgDate:item.mfgDate||null,packing:item.packing||null,purchaseRate:Number(item.price)||0,mrp:Number(item.mrp)||0,sellingRate:Number(item.sellingRate)||0,markup:Number(item.markup)||0,quantity:delta,createdAt:now,updatedAt:now},'insert-inventory-batch');
             }
           }
         }
 
+        documentCreateStage='update-item-stock';documentCreateTable='items';
         // Update stock for products — always in base-unit (Unit 1) terms, regardless
         // of which unit the line was sold/purchased in.
         if (item.itemId && !isServiceItem(firmId,item.itemId)) {
@@ -1081,10 +1175,12 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
     // collected/paid at billing time into the same payment_allocations ledger that
     // Payment Out/Receipt use, so cash/bank, ledger and status stay one source of truth.
     if ((isInvoiceDocument || isAccountingReturn) && status !== 'draft' && status !== 'cancelled') {
+      documentCreateStage='create-payment-ledger';
+      documentCreateTable='payments';
       if (paidAmount > 0 && normalizedPartyId && normalizedPosPaymentIds.length === 0) {
         const payType = documentType === 'sale_invoice' || storedDocumentType === 'purchase_return' ? 'payment_in' : 'payment_out';
         const breakdown = Array.isArray(paymentBreakdown)
-          ? paymentBreakdown.map((x:any)=>({ method: String(x?.method || 'cash'), amount: Math.max(0, parseFloat(String(x?.amount)) || 0) })).filter((x:any)=>x.amount > 0)
+          ? paymentBreakdown.map((x:any)=>({ method: String(x?.method || 'cash'), amount: Math.max(0, parseFloat(String(x?.amount)) || 0), bankId: String(x?.bankId || bankId || '').trim() || null })).filter((x:any)=>x.amount > 0)
           : [];
         const rows = breakdown.length ? breakdown : [{ method: paymentType || 'cash', amount: paidAmount }];
         let allocated = 0;
@@ -1093,14 +1189,15 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
           const amount = Math.min(row.amount, remaining);
           if (amount <= 0) continue;
           const payId = uuidv4();
-          db.prepare(`INSERT INTO payments (id, firmId, type, partyId, partyName, amount, paymentMethod, bankId,
-              receiptNumber, paymentDate, reference, description, linkedDocumentId, createdAt, updatedAt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(payId, firmId, payType, normalizedPartyId, normalizedPartyName, amount, row.method, row.method === 'bank' ? bankId : null,
-              null, documentDate, `Auto: ${docNumber}`, 'Collected at billing', id, now, now);
-          db.prepare('INSERT INTO payment_allocations (id, firmId, paymentId, documentId, amount, createdAt) VALUES (?, ?, ?, ?, ?, ?)')
-            .run(uuidv4(), firmId, payId, id, amount, now);
-          applyFunds(firmId, row.method, row.method === 'bank' ? bankId : null, amount, payType === 'payment_in' ? 1 : -1, now);
+          const selectedBankId=String((row as any).bankId || bankId || '').trim() || null;
+          if(row.method==='bank' && selectedBankId && !db.prepare('SELECT id FROM bank_accounts WHERE id=? AND firmId=? AND COALESCE(isActive,1)=1').get(selectedBankId,firmId))
+            return res.status(400).json({error:'Select a valid active bank account for the bank payment before saving this bill.',code:'INVALID_PAYMENT_BANK_REFERENCE'});
+          const paymentValues:any={id:payId,firmId,type:payType,partyId:normalizedPartyId,partyName:normalizedPartyName,amount,paymentMethod:row.method,bankId:row.method==='bank'?selectedBankId:null,receiptNumber:null,paymentDate:documentDate,reference:`Auto: ${docNumber}`,description:'Collected at billing',linkedDocumentId:id,createdAt:now,updatedAt:now};
+          documentCreateStage='insert-payment';documentCreateTable='payments';
+          insertValidatedDocumentRow('payments',paymentValues,documentCreateStage);
+          documentCreateStage='insert-payment-allocation';documentCreateTable='payment_allocations';
+          insertValidatedDocumentRow('payment_allocations',{id:uuidv4(),firmId,paymentId:payId,documentId:id,amount,createdAt:now},documentCreateStage);
+          applyFunds(firmId, row.method, row.method === 'bank' ? selectedBankId : null, amount, payType === 'payment_in' ? 1 : -1, now);
           allocated += amount;
           if (allocated >= paidAmount - 0.0001) break;
         }
@@ -1108,7 +1205,7 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
       // If POS payment(s) were confirmed before the bill, link those exact payment rows to this invoice.
       // This is the single source of truth: no second payment is created during invoice save.
       if (normalizedPosPaymentIds.length) {
-        const addAllocation = db.prepare('INSERT INTO payment_allocations (id, firmId, paymentId, documentId, amount, createdAt) VALUES (?, ?, ?, ?, ?, ?)');
+        const addAllocation = (paymentId:string,amount:number) => insertValidatedDocumentRow('payment_allocations',{id:uuidv4(),firmId,paymentId,documentId:id,amount,createdAt:now},'insert-pos-payment-allocation');
         let remaining = Math.max(0, Number(total)||0);
         for (const paymentId of normalizedPosPaymentIds) {
           if (remaining <= 0.004) break;
@@ -1118,7 +1215,8 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
           const available = Math.max(0, Number(pay.amount||0) - Number(alreadyAllocated?.total||0));
           const take = Math.min(available, remaining);
           if (take <= 0.004) continue;
-          addAllocation.run(uuidv4(), firmId, paymentId, id, +take.toFixed(2), now);
+          documentCreateStage='insert-payment-allocation';documentCreateTable='payment_allocations';
+          addAllocation(paymentId,+take.toFixed(2));
           db.prepare('UPDATE payments SET linkedDocumentId=?, updatedAt=? WHERE id=? AND firmId=?').run(id, now, paymentId, firmId);
           remaining = +(remaining - take).toFixed(2);
         }
@@ -1147,13 +1245,14 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
               AND (p.amount - COALESCE(a.allocated,0)) > 0.004
             ORDER BY p.paymentDate ASC, p.createdAt ASC
           `).all(firmId, normalizedPartyId, advancePaymentType) as any[];
-          const addAdvance = db.prepare('INSERT INTO payment_allocations (id, firmId, paymentId, documentId, amount, createdAt) VALUES (?, ?, ?, ?, ?, ?)');
+          const addAdvance = (paymentId:string,amount:number) => insertValidatedDocumentRow('payment_allocations',{id:uuidv4(),firmId,paymentId,documentId:id,amount,createdAt:now},'insert-advance-allocation');
           for (const adv of priorAdvances) {
             if (remainingToPay <= 0.004) break;
             const available = Math.max(0, Number(adv.available) || 0);
             const take = Math.min(available, remainingToPay);
             if (take <= 0.004) continue;
-            addAdvance.run(uuidv4(), firmId, adv.id, id, +take.toFixed(2), now);
+            documentCreateStage='insert-advance-allocation';documentCreateTable='payment_allocations';
+            addAdvance(adv.id,+take.toFixed(2));
             remainingToPay = +(remainingToPay - take).toFixed(2);
           }
         }
@@ -1204,6 +1303,7 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
 
     if (String(documentType)==='sale_invoice' && status!=='draft' && status!=='cancelled' && normalizedPartyId && String(normalizedPartyName||'').trim().toLowerCase()!=='cash customer') { try { crmEarnPoints(firmId,String(normalizedPartyId),Number(total)||0,items,id,String(docNumber||'')); } catch(e:any) { console.error('[CRM] auto earn failed',e?.message||e); } }
 
+    documentCreateStage='write-document-audit';documentCreateTable='document_audit_logs';
     const doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(id);
     const docItems = db.prepare('SELECT * FROM document_items WHERE documentId = ?').all(id);
     writeDocumentAudit(id, String(firmId), 'CREATED', null, [], doc, docItems, req, 'Transaction created');
@@ -1221,10 +1321,13 @@ router.post('/', atomicDocumentCreate((req: Request, res: Response) => {
     const rawCode = String(err?.code || err?.errno || 'UNCLASSIFIED');
     const errorName = rawName.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 60) || 'Error';
     const errorCode = rawCode.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80) || 'UNCLASSIFIED';
-    console.error(`[Documents] Create error [${diagnosticId}]`, err?.stack || err);
-    res.status(500).json({
-      error: 'Document could not be saved. Please retry or contact BizzPro support.',
-      code: 'DOCUMENT_CREATE_FAILED', errorName, errorCode, diagnosticId
+    const failureStage=String(err?.bizzproStage || documentCreateStage || 'document-create').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80);
+    const failureTable=String(err?.bizzproTable || documentCreateTable || 'unknown').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,80);
+    console.error(`[Documents] Create error [${diagnosticId}] stage=${failureStage} table=${failureTable}`, err?.stack || err);
+    const invalidReference=String(err?.code||'')==='BIZZPRO_INVALID_FOREIGN_KEY_REFERENCE';
+    res.status(invalidReference?400:500).json({
+      error: invalidReference ? String(err?.message||'A linked record is no longer available. Refresh the selected master and try again.') : 'Document could not be saved. Please retry or contact BizzPro support.',
+      code: invalidReference ? 'DOCUMENT_FOREIGN_KEY_INVALID' : 'DOCUMENT_CREATE_FAILED', errorName, errorCode, diagnosticId, failureStage, failureTable
     });
   }
 }));
@@ -1238,6 +1341,8 @@ router.post('/convert-pending-to-invoice', (req: Request, res: Response) => {
     const phoneCheck = validateMobile(phone);
     if (!phoneCheck.valid) return res.status(400).json({ error: phoneCheck.error });
     if (!firmId || !partyName || !Array.isArray(sourceIds) || !sourceIds.length) return res.status(400).json({ error: 'firmId, partyName and sourceIds are required' });
+    const activeFirm = db.prepare('SELECT id FROM firms WHERE id=?').get(String(firmId));
+    if (!activeFirm) return res.status(400).json({ error: 'Selected company is no longer available. Refresh the company and try again.', code: 'INVALID_FIRM_REFERENCE' });
     syncNegativeStockFromRequest(firmId, req.body?.allowNegativeStock);
     const now = new Date().toISOString();
     const result = db.transaction(() => {

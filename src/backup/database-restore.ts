@@ -20,6 +20,11 @@ export function validateBackupFile(filePath: string) {
   try {
     const integrity = checkDb.pragma('integrity_check') as any[];
     if (!integrity.length || String(integrity[0].integrity_check).toLowerCase() !== 'ok') throw new Error('Backup integrity check failed.');
+    const sourceFkIssues=checkDb.pragma('foreign_key_check') as any[];
+    if(sourceFkIssues.length){
+      const first=sourceFkIssues[0]||{};
+      throw new Error(`The downloaded cloud backup itself contains a broken relationship: table ${String(first.table||'unknown')}, row ${String(first.rowid??'unknown')}, missing parent ${String(first.parent||'unknown')}. No local company data was changed.`);
+    }
     const selfCheck=verifyBackupIntegrityManifest(checkDb);
     if(selfCheck.present && !selfCheck.verified) throw new Error('Backup self-verification failed.');
     const tables = new Set((checkDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as any[]).map(x => String(x.name)));
@@ -109,6 +114,27 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
       sourceCols.set(table,new Set((source.prepare(`PRAGMA table_info(\`${table.replace(/`/g,'``')}\`)`).all() as any[]).map(c=>String(c.name))));
       sourceFks.set(table,source.prepare(`PRAGMA foreign_key_list(\`${table.replace(/`/g,'``')}\`)`).all() as any[]);
     }
+    // The destination can have newer/stricter FK declarations than the cloud
+    // snapshot. Use both schemas for relationship discovery and ID remapping,
+    // so legacy backups remain compatible with current destination constraints.
+    const targetTables=new Set((targetDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as any[]).map(x=>String(x.name)));
+    const targetCols=new Map<string,Set<string>>();
+    const targetColumnInfo=new Map<string,Map<string,any>>();
+    for(const table of targetTables){
+      const info=targetDb.prepare(`PRAGMA table_info(\`${table.replace(/`/g,'``')}\`)`).all() as any[];
+      targetCols.set(table,new Set(info.map((c:any)=>String(c.name))));
+      targetColumnInfo.set(table,new Map(info.map((c:any)=>[String(c.name),c])));
+    }
+    const targetFks=new Map<string,any[]>();
+    for(const table of targetTables) targetFks.set(table,targetDb.prepare(`PRAGMA foreign_key_list(\`${table.replace(/`/g,'``')}\`)`).all() as any[]);
+    const relationshipFks=(table:string)=>{
+      const unique=new Map<string,any>();
+      for(const fk of [...(sourceFks.get(table)||[]),...(targetFks.get(table)||[])]){
+        const key=[String(fk.table||''),String(fk.from||''),String(fk.to||'id')].join('|');
+        if(key!=='||id') unique.set(key,fk);
+      }
+      return [...unique.values()];
+    };
     const included=new Set<string>(['firms']);
     for(const table of sourceTables) if(sourceCols.get(table)?.has('firmId')) included.add(table);
     // Include child tables without firmId (for example payroll_items) only when
@@ -118,7 +144,7 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
       changed=false;
       for(const table of sourceTables){
         if(included.has(table) || table==='users') continue;
-        const declared=(sourceFks.get(table)||[]).some(fk=>included.has(String(fk.table)));
+        const declared=relationshipFks(table).some(fk=>included.has(String(fk.table)));
         const implicit=Object.entries(BACKUP_IMPLICIT_RELATIONS).some(([column,parent])=>sourceCols.get(table)?.has(column)&&included.has(parent));
         if(declared||implicit){included.add(table);changed=true;}
       }
@@ -128,7 +154,7 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
     while(pending.size){
       let progressed=false;
       for(const table of Array.from(pending)){
-        const parents=(sourceFks.get(table)||[]).map(fk=>String(fk.table)).filter(parent=>included.has(parent)&&parent!==table);
+        const parents=relationshipFks(table).map(fk=>String(fk.table)).filter(parent=>included.has(parent)&&parent!==table);
         if(parents.every(parent=>order.includes(parent) || !pending.has(parent))){order.push(table);pending.delete(table);progressed=true;}
       }
       if(!progressed) throw new Error('Backup table relationships could not be safely ordered.');
@@ -138,7 +164,7 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
       if(table==='firms') return source.prepare('SELECT * FROM firms WHERE id=?').all(sourceFirmId) as any[];
       if(table==='users') return source.prepare('SELECT * FROM users WHERE id IN (SELECT userId FROM firm_users WHERE firmId=?)').all(sourceFirmId) as any[];
       if(cols.has('firmId')) return source.prepare(`SELECT * FROM \`${table.replace(/`/g,'``')}\` WHERE firmId=?`).all(sourceFirmId) as any[];
-      const predicates=(sourceFks.get(table)||[]).filter(fk=>included.has(String(fk.table))).map(fk=>{
+      const predicates=relationshipFks(table).filter(fk=>included.has(String(fk.table))).map(fk=>{
         const child=String(fk.from).replace(/"/g,'""'); const parent=String(fk.table).replace(/"/g,'""'); const parentCol=String(fk.to||'id').replace(/"/g,'""');
         return `\`${child}\` IN (SELECT \`${parentCol}\` FROM \`${parent}\`)`;
       });
@@ -149,11 +175,6 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
       if(!predicates.length) return [];
       return source.prepare(`SELECT * FROM \`${table.replace(/`/g,'``')}\` WHERE ${predicates.join(' OR ')}`).all() as any[];
     };
-    const targetTables=new Set((targetDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as any[]).map(x=>String(x.name)));
-    const targetCols=new Map<string,Set<string>>();
-    for(const table of targetTables) targetCols.set(table,new Set((targetDb.prepare(`PRAGMA table_info(\`${table.replace(/`/g,'``')}\`)`).all() as any[]).map((c:any)=>String(c.name))));
-    const targetFks=new Map<string,any[]>();
-    for(const table of targetTables) targetFks.set(table,targetDb.prepare(`PRAGMA foreign_key_list(\`${table.replace(/`/g,'``')}\`)`).all() as any[]);
     // Never silently downgrade a backup by skipping tables or dropping columns.
     // That behavior is a direct cause of apparently successful restores with
     // missing item attributes, stock detail, or transaction fields.
@@ -179,14 +200,19 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
     }
     const importedRowCounts=new Map<string,number>();
     const expectedRowCounts=new Map<string,number>();
+    // Track the last mutation so deferred FK failures (which SQLite may report
+    // only when the transaction commits) are not reduced to a generic message.
+    let restoreStage='transaction-start';
+    let restoreContext='';
     const tx=targetDb.transaction(()=>{
+      restoreStage='defer-foreign-keys';
       targetDb.pragma('defer_foreign_keys = ON');
-      if(targetTables.has('sync_runtime')) targetDb.prepare('UPDATE sync_runtime SET suppressTriggers=1 WHERE id=1').run();
+      if(targetTables.has('sync_runtime')) { restoreStage='suppress-sync-triggers'; restoreContext='sync_runtime.id=1'; targetDb.prepare('UPDATE sync_runtime SET suppressTriggers=1 WHERE id=1').run(); }
       if(targetTables.has('sync_changes')){
         if(targetTables.has('sync_queue')) targetDb.prepare('DELETE FROM sync_queue WHERE changeId IN (SELECT changeId FROM sync_changes WHERE firmId=?)').run(targetFirmId);
         targetDb.prepare('DELETE FROM sync_changes WHERE firmId=?').run(targetFirmId);
       }
-      for(const table of ['sync_conflicts','sync_tombstones','sync_files']) if(targetTables.has(table)) targetDb.prepare(`DELETE FROM \`${table}\` WHERE firmId=?`).run(targetFirmId);
+      for(const table of ['sync_conflicts','sync_tombstones','sync_files']) if(targetTables.has(table)) { restoreStage='clear-firm-sync-state'; restoreContext=`table=${table}, firmId=${targetFirmId}`; targetDb.prepare(`DELETE FROM \`${table}\` WHERE firmId=?`).run(targetFirmId); }
       // Remove legacy child rows that have no firmId and no declared FK.
       // They must be cleared by selected-company parent IDs before those
       // parents are replaced, otherwise old transaction/stock sidecars remain
@@ -202,6 +228,7 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
         }
         if(clauses.length){
           const sql=`DELETE FROM \`${table.replace(/`/g,'``')}\` WHERE ${clauses.join(' OR ')}`;
+          restoreStage='clear-legacy-firm-child-rows'; restoreContext=`table=${table}, firmId=${targetFirmId}`;
           targetDb.prepare(sql).run(...Array(clauses.length).fill(targetFirmId));
         }
       }
@@ -209,15 +236,17 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
       // newer tables absent from an older backup. FK cascades remove declared
       // dependent rows; the explicit pass above handles legacy undeclared links.
       for(const table of targetFirmTables){
+        restoreStage='delete-existing-firm-rows'; restoreContext=`table=${table}, firmId=${targetFirmId}`;
         targetDb.prepare(`DELETE FROM \`${table.replace(/`/g,'``')}\` WHERE firmId=?`).run(targetFirmId);
       }
-      if(targetTables.has('firms')) targetDb.prepare('DELETE FROM firms WHERE id=?').run(targetFirmId);
+      if(targetTables.has('firms')) { restoreStage='delete-target-firm'; restoreContext=`firms.id=${targetFirmId}`; targetDb.prepare('DELETE FROM firms WHERE id=?').run(targetFirmId); }
       // Users are global identities and can be shared by multiple firms. Map
       // source user IDs to existing local users by email so recovery-workspace
       // users created on a fresh PC are not duplicated or orphaned.
       const userIdMap=new Map<string,string>();
       for(const table of order){
         if(!targetTables.has(table)) continue;
+        restoreStage='prepare-import-table'; restoreContext=`table=${table}`;
         const rows=getRows(table); expectedRowCounts.set(table,rows.length); if(!rows.length) continue;
         const destCols=targetCols.get(table)||new Set<string>();
         const names=Object.keys(rows[0]).filter(name=>destCols.has(name));
@@ -244,8 +273,19 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
           // Repoint tenant columns and declared foreign keys to the destination
           // firm and to the freshly allocated IDs of imported parent rows.
           if(Object.prototype.hasOwnProperty.call(row,'firmId')) row.firmId=targetFirmId;
-          for(const fk of (sourceFks.get(table)||[])){
-            const parent=String(fk.table); const from=String(fk.from); const oldId=String(row[from]??'');
+          for(const fk of relationshipFks(table)){
+            const parent=String(fk.table); const from=String(fk.from);
+            if(!Object.prototype.hasOwnProperty.call(row,from)) continue;
+            const rawValue=row[from];
+            // SQLite treats '' as a real FK value, not as an absent relation.
+            // Normalize only optional destination FK columns to NULL; required
+            // references remain strict and are never bypassed.
+            if(typeof rawValue==='string' && rawValue.trim()===''){
+              const columnInfo=targetColumnInfo.get(table)?.get(from);
+              if(columnInfo && Number(columnInfo.notnull)!==1 && Number(columnInfo.pk)===0){ row[from]=null; continue; }
+            }
+            const oldId=String(rawValue??'');
+            if(!oldId) continue;
             if(parent==='firms' && oldId===sourceFirmId){ row[from]=targetFirmId; continue; }
             if(parent==='users' && userIdMap.has(oldId)){ row[from]=userIdMap.get(oldId); continue; }
             const parentMap=rowIdMaps.get(parent); if(parentMap?.has(oldId)) row[from]=parentMap.get(oldId);
@@ -275,13 +315,14 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
           const pk=(source.prepare(`PRAGMA table_info(\`${table.replace(/`/g,'``')}\`)`).all() as any[]).filter(c=>Number(c.pk)>0);
           if(pk.length===1 && rowIdMaps.get(table)?.has(String(row[pk[0].name]??''))) row[pk[0].name]=rowIdMaps.get(table)!.get(String(row[pk[0].name]));
           let insertResult:any;
+          const keyColumns=pk.map((column:any)=>String(column.name));
+          const keyLabel=keyColumns.length ? keyColumns.map((column:string)=>`${column}=${String(row[column]??'NULL')}`).join(', ') : 'primary key unavailable';
+          restoreStage='insert-backup-row'; restoreContext=`table=${table}, ${keyLabel}`;
           try {
             insertResult=stmt.run(...names.map(name=>row[name]));
           } catch (error:any) {
             const message=String(error?.message||'');
             if (/FOREIGN KEY constraint failed|SQLITE_CONSTRAINT_FOREIGNKEY/i.test(message)) {
-              const keyColumns=pk.map((column:any)=>String(column.name));
-              const keyLabel=keyColumns.length ? keyColumns.map((column:string)=>`${column}=${String(row[column]??'NULL')}`).join(', ') : 'primary key unavailable';
               throw new Error(`Cloud backup restore stopped at table ${table} (${keyLabel}): a referenced parent row is missing or its ID could not be mapped. No restore changes were committed. Original SQLite error: ${message}`);
             }
             throw error;
@@ -316,6 +357,7 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
         if(Number(missingNumbers?.c||0)>0) throw new Error('Backup restore validation failed: one or more invoice/document numbers are missing.');
       }
       if(targetTables.has('sync_runtime')) targetDb.prepare('UPDATE sync_runtime SET suppressTriggers=0 WHERE id=1').run();
+      restoreStage='foreign-key-audit'; restoreContext=`destinationFirmId=${targetFirmId}`;
       const fk=targetDb.pragma('foreign_key_check') as any[];
       if(fk.length) {
         const first=fk[0]||{};
@@ -325,12 +367,25 @@ export function mergeFirmBackupIntoDatabase(targetDb:any, backupPath:string, tar
         const fkIndex=first.fkid===null||first.fkid===undefined?'unknown':String(first.fkid);
         throw new Error(`Company restore relationship check failed: table ${table}, row ${rowid}, missing parent ${parent}, foreign-key index ${fkIndex}. Restore was rolled back; other companies and the original backup remain unchanged.`);
       }
+      restoreStage='verify-restored-firm'; restoreContext=`firms.id=${targetFirmId}`;
       const verify=targetDb.prepare('SELECT id FROM firms WHERE id=?').get(targetFirmId) as any;
       if(!verify) throw new Error('Company restore verification failed.');
       const otherFirmIdsAfter=(targetDb.prepare('SELECT id FROM firms WHERE id<>? ORDER BY id').all(targetFirmId) as any[]).map((row:any)=>String(row.id));
       if(JSON.stringify(otherFirmIdsAfter)!==JSON.stringify(otherFirmIdsBefore)) throw new Error('Company restore isolation check failed: another company was changed. The restore transaction was rolled back.');
+      restoreStage='transaction-commit'; restoreContext=`destinationFirmId=${targetFirmId}`;
     });
-    tx();
+    try {
+      tx();
+    } catch (error:any) {
+      const message=String(error?.message||error||'Unknown SQLite restore failure');
+      if(/FOREIGN KEY constraint failed|SQLITE_CONSTRAINT_FOREIGNKEY/i.test(message)) {
+        let violations:any[]=[];
+        try { violations=targetDb.pragma('foreign_key_check') as any[]; } catch {}
+        const detail=violations.slice(0,10).map((fk:any)=>`table=${String(fk.table||'unknown')}, row=${String(fk.rowid??'unknown')}, parent=${String(fk.parent||'unknown')}, fkid=${String(fk.fkid??'unknown')}`).join(' | ');
+        throw new Error(`Cloud backup restore FK failure at stage ${restoreStage}; context ${restoreContext||'unavailable'}.${detail?` FK audit: ${detail}.`:''} Transaction was rolled back; other firms and the original backup are preserved. Original SQLite error: ${message}`);
+      }
+      throw error;
+    }
     const imageAssets=restoreFirmImageAssets(source,sourceFirmId,targetFirmId);
     if(imageAssets.pathMap.size && targetTables.has('items') && targetCols.get('items')?.has('imageUrl')){
       const update=targetDb.prepare('UPDATE items SET imageUrl=? WHERE firmId=? AND imageUrl=?');

@@ -1221,7 +1221,7 @@ export function initializeDatabase() {
         insertUser.run(uid, String(f.name || 'Owner') + ' Owner', email, f.phone || null, now, now);
         u = { id: uid };
       }
-      insertMember.run(uuidv4(), f.id, u.id, 'owner', ownerPermissions, 1, now, now);
+      insertMember.run(uuidv4(), f.id, u.id, 'owner', ownerPermissions, now, now);
     }
     console.log('[DB] Multi-user migration: owner memberships ready');
   } catch (e) {
